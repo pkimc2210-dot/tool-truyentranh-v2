@@ -89,6 +89,8 @@ export async function renderComicPageToDataUrl(
     const ctx = finalCanvas.getContext('2d');
     if (!ctx) return null;
 
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(offscreenEl, 0, 0, pageW, pageH);
 
     if (options.includeWatermark) {
@@ -118,9 +120,10 @@ export async function renderComicPageToDataUrl(
     }
 
     const fmt = options.format ?? 'png';
-    const mime = fmt === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const quality = options.quality ?? 0.96;
-    return finalCanvas.toDataURL(mime, quality);
+    if (fmt === 'jpeg') {
+      return finalCanvas.toDataURL('image/jpeg', options.quality ?? 0.96);
+    }
+    return finalCanvas.toDataURL('image/png');
   } finally {
     staticCanvas.dispose();
   }

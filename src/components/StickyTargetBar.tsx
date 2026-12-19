@@ -470,7 +470,7 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
             title={
               !stickyTarget
                 ? 'Hãy chọn và cố định Bộ truyện + Tập đích trước khi đẩy trang'
-                : 'Tự động lấy MAX(page_order) từ Supabase, nén WebP 0.85 lên Cloudinary và nối tiếp vào cuối tập — tuyệt đối không ghi đè trang cũ'
+                : 'Tự động lấy MAX(page_order) từ Supabase, xuất ảnh PNG nguyên gốc không nén mất dữ liệu lên Cloudinary và nối tiếp vào cuối tập — tuyệt đối không ghi đè trang cũ'
             }
             className={`h-8 px-3 rounded-md text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               isPushing

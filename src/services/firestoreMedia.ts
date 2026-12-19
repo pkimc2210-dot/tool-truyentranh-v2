@@ -24,7 +24,7 @@ const inMemoryDataUrlCache = new Map<string, string>();
 const inflightDownloads = new Map<string, Promise<Blob | null>>();
 
 /**
- * Ensures any local image (idb:, data:image/) is compressed to WebP (0.85) and uploaded to Cloudinary.
+ * Ensures any local image (idb:, data:image/) is uploaded as lossless PNG (`image/png`) at original resolution to Cloudinary.
  * Already-hosted HTTPS URLs (including Cloudinary links), legacy `fs:` refs, and `/assets/` paths are preserved.
  */
 export async function ensureFirestoreMediaRef(
@@ -57,7 +57,6 @@ export async function ensureFirestoreMediaRef(
     const uploaded = await uploadAssetToCloudinary({
       source: trimmed,
       assetKind,
-      quality: 0.85,
     });
     return uploaded.secureUrl;
   }

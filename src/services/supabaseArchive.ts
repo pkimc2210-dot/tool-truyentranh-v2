@@ -244,7 +244,7 @@ export async function fetchChapterPagesFromSupabase(chapterId: string): Promise<
 }
 
 /**
- * Creates a new story in Supabase `stories` table, uploading cover to Cloudinary WebP if needed.
+ * Creates a new story in Supabase `stories` table, uploading cover as lossless PNG to Cloudinary if needed.
  */
 export async function createStoryInSupabase(
   comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
@@ -428,7 +428,7 @@ export async function deleteChapterInSupabase(chapterId: string): Promise<void> 
  * STRICT APPEND-ONLY PUBLISH PIPELINE (NEVER OVERWRITES EXISTING PAGES):
  * 1. Fetch MAX(page_order) directly from Supabase server (halts on any API error).
  * 2. Compute nextPageOrder = (maxOrder || 0) + 1.
- * 3. Compress each page to WebP (0.85) in browser & upload to Cloudinary
+ * 3. Export each page as lossless PNG (`image/png`) at 100% original resolution & upload to Cloudinary
  *    under `truyentranh/{story_slug}/{chapter_slug}/trang_{page_number}_{timestamp}`.
  * 4. INSERT new rows into Supabase `pages` table keeping ALL previous rows intact.
  */
@@ -468,14 +468,14 @@ export async function appendPagesToChapterInSupabase(params: {
     caption: string;
   }> = [];
 
-  // Step 3 & 4: Compress to WebP (0.85) and upload each page to Cloudinary
+  // Step 3 & 4: Export lossless PNG at original resolution and upload each page to Cloudinary
   for (let i = 0; i < params.pages.length; i++) {
     const pageOrder = firstPageOrder + i;
     const item = params.pages[i];
     params.onProgress?.(
       params.pages.length === 1
-        ? `Đang nén WebP & tải Trang ${pageOrder} lên Cloudinary...`
-        : `Đang nén WebP & tải Trang ${pageOrder} (${i + 1}/${params.pages.length})...`
+        ? `Đang xuất PNG nguyên gốc & tải Trang ${pageOrder} lên Cloudinary...`
+        : `Đang xuất PNG nguyên gốc & tải Trang ${pageOrder} (${i + 1}/${params.pages.length})...`
     );
 
     const uploaded = await uploadComicPageToCloudinary({
@@ -483,7 +483,6 @@ export async function appendPagesToChapterInSupabase(params: {
       storySlug,
       chapterSlug,
       pageNumber: pageOrder,
-      quality: 0.85,
     });
 
     const width = uploaded.width || item.width || 0;
@@ -590,7 +589,7 @@ export async function saveFullChapterInSupabase(params: {
     }
   }
 
-  // Upload any local (non-https) pages to Cloudinary WebP
+  // Upload any local (non-https) pages to Cloudinary as lossless PNG at original resolution
   const finalPages: Array<{
     chapter_id: string;
     page_order: number;
@@ -614,7 +613,6 @@ export async function saveFullChapterInSupabase(params: {
         storySlug,
         chapterSlug,
         pageNumber: pageOrder,
-        quality: 0.85,
       });
       imageUrl = uploaded.secureUrl;
       width = uploaded.width || width;

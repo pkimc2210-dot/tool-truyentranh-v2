@@ -19,7 +19,7 @@ import type {
   PageNamingConfig,
 } from '../types';
 import { ensureFirestoreMediaRef, resolveFirestoreMediaToDataUrl } from './firestoreMedia';
-import { isFirestoreMediaSrc } from './mediaStore';
+import { getMediaSrcAsDataUrl, isFirestoreMediaSrc, isIndexedDbSrc } from './mediaStore';
 import type { SyncedStudioState } from './studioSyncApi';
 
 const STUDIO_META_DOC_ID = 'workspace';
@@ -53,12 +53,17 @@ function computePageContentSignature(page: Record<string, unknown>): string {
 
 /**
  * Strip undefined values recursively because Firestore rejects `undefined` in objects/arrays.
+ * Preserves non-plain objects such as Firestore FieldValue (serverTimestamp) and Timestamp instances.
  */
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
     return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
   }
   if (value && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return value;
+    }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v !== undefined) {
@@ -68,6 +73,38 @@ function stripUndefinedDeep<T>(value: T): T {
     return out as T;
   }
   return value;
+}
+
+/**
+ * Accepts only valid short cloud/asset references (<= 500 chars) for Firestore storage.
+ * Never truncates raw base64 data URLs or stores ephemeral blob:/idb:/gdrive: refs.
+ */
+function sanitizeCloudImageRef(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return '';
+  if (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('fs:') ||
+    trimmed.startsWith('/assets/')
+  ) {
+    return trimmed;
+  }
+  return '';
+}
+
+function isLikelyTruncatedDataUrl(val: string): boolean {
+  if (!val.startsWith('data:image/')) return false;
+  const commaIdx = val.indexOf(',');
+  if (commaIdx === -1) return true;
+  const header = val.slice(0, commaIdx);
+  const payload = val.slice(commaIdx + 1);
+  if (!payload) return true;
+  if (header.includes(';base64')) {
+    if (val.length === 500 || payload.length % 4 !== 0) return true;
+  }
+  return false;
 }
 
 /**
@@ -113,13 +150,29 @@ export async function fetchFirestoreStudioState(): Promise<SyncedStudioState | n
       const pageId = pDoc.id;
       resolvedIds.add(pageId);
 
-      // Resolve legacy fs:<assetId> refs to data URLs (Cloudinary HTTPS URLs pass straight through)
+      // Resolve legacy fs:<assetId> / idb: refs and filter out legacy gdrive:, stale blob:, or truncated base64 stubs
       const resolveMaybeFs = async (val: unknown): Promise<string | null> => {
-        if (typeof val !== 'string' || !val.trim()) return null;
-        if (isFirestoreMediaSrc(val)) {
-          return (await resolveFirestoreMediaToDataUrl(val)) || null;
+        if (typeof val !== 'string') return null;
+        const trimmed = val.trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('gdrive:') || trimmed.startsWith('blob:')) return null;
+        if (isFirestoreMediaSrc(trimmed)) {
+          return (await resolveFirestoreMediaToDataUrl(trimmed)) || null;
         }
-        return val;
+        if (isIndexedDbSrc(trimmed)) {
+          return (await getMediaSrcAsDataUrl(trimmed)) || null;
+        }
+        if (trimmed.startsWith('data:image/')) {
+          return isLikelyTruncatedDataUrl(trimmed) ? null : trimmed;
+        }
+        if (
+          trimmed.startsWith('https://') ||
+          trimmed.startsWith('http://') ||
+          trimmed.startsWith('/')
+        ) {
+          return trimmed;
+        }
+        return null;
       };
 
       const [sourceDataUrl, colorDataUrl, cleanDataUrl, thumbDataUrl] = await Promise.all([
@@ -226,12 +279,12 @@ export async function syncStudioStateToFirestore(
       isCompleted: Boolean(page.isCompleted),
       isDoubleSpread: Boolean(page.isDoubleSpread),
       completedAt: Number(page.completedAt) || 0,
-      renderedCleanDataUrl: clampString(cleanFs, 500, ''),
-      renderedThumbDataUrl: clampString(thumbFs, 500, ''),
-      sourceImageUrl: clampString(sourceFs, 500, ''),
+      renderedCleanDataUrl: sanitizeCloudImageRef(cleanFs),
+      renderedThumbDataUrl: sanitizeCloudImageRef(thumbFs),
+      sourceImageUrl: sanitizeCloudImageRef(sourceFs),
       sourceFileName: clampString(page.sourceFileName, 200, ''),
       sourceRotation: Number(page.sourceRotation) || 0,
-      colorImageUrl: clampString(colorFs, 500, ''),
+      colorImageUrl: sanitizeCloudImageRef(colorFs),
       colorFileName: clampString(page.colorFileName, 200, ''),
       colorWidth: Number(page.colorWidth) || 0,
       colorHeight: Number(page.colorHeight) || 0,
@@ -258,8 +311,17 @@ export async function syncStudioStateToFirestore(
           updatedAt: serverTimestamp(),
         });
       } else {
+        const existingData = existingSnap.data() as Record<string, unknown>;
         await updateDoc(pageRef, {
           ...comparableBody,
+          renderedCleanDataUrl:
+            comparableBody.renderedCleanDataUrl || sanitizeCloudImageRef(existingData.renderedCleanDataUrl),
+          renderedThumbDataUrl:
+            comparableBody.renderedThumbDataUrl || sanitizeCloudImageRef(existingData.renderedThumbDataUrl),
+          sourceImageUrl:
+            comparableBody.sourceImageUrl || sanitizeCloudImageRef(existingData.sourceImageUrl),
+          colorImageUrl:
+            comparableBody.colorImageUrl || sanitizeCloudImageRef(existingData.colorImageUrl),
           updatedAt: serverTimestamp(),
         });
       }
@@ -283,28 +345,35 @@ export async function syncStudioStateToFirestore(
   }
   lastSyncedPageIds = currentIds;
 
-  // Update workspace metadata doc
+  // Update workspace metadata doc (keep serverTimestamp() outside stripUndefinedDeep!)
   const metaRef = doc(db, 'studio_meta', STUDIO_META_DOC_ID);
   const metaPath = `studio_meta/${STUDIO_META_DOC_ID}`;
-  const metaFields = stripUndefinedDeep({
+  const cleanMetaFields = stripUndefinedDeep({
     seriesTitle: clampString(payload.seriesTitle, 200, 'Bộ Truyện Tranh Mới'),
     pageNaming: payload.pageNaming || { prefix: 'Trang ', startNumber: '001' },
-    activePageId: clampString(payload.activePageId, 128, pageOrder[0] || ''),
+    activePageId: clampString(
+      payload.activePageId ? sanitizeId(payload.activePageId, 128) : pageOrder[0] || '',
+      128,
+      ''
+    ),
     pageOrder: pageOrder.slice(0, 600),
     defaultFontPref: payload.defaultFontPref || {},
     customFonts: boundCustomFontsForMeta(payload.customFonts),
-    updatedAt: serverTimestamp(),
   });
 
   try {
     const metaSnap = await getDoc(metaRef);
     if (!metaSnap.exists()) {
       await setDoc(metaRef, {
-        ...metaFields,
+        ...cleanMetaFields,
         createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(metaRef, metaFields);
+      await updateDoc(metaRef, {
+        ...cleanMetaFields,
+        updatedAt: serverTimestamp(),
+      });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, metaPath);

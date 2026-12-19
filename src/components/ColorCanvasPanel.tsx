@@ -663,26 +663,36 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
           // 2. Wait for color image onload + decode() to get exact native naturalWidth x naturalHeight
           if (page.colorImageUrl) {
-            const htmlImg = await loadHtmlImageDecoded(page.colorImageUrl);
-            if (runId !== hydrationRunIdRef.current || fabricRef.current !== canvas) return;
+            try {
+              const htmlImg = await loadHtmlImageDecoded(page.colorImageUrl);
+              if (runId !== hydrationRunIdRef.current || fabricRef.current !== canvas) return;
 
-            const naturalW = htmlImg.naturalWidth || pageColorWidthRef.current || DEFAULT_PAGE_W;
-            const naturalH = htmlImg.naturalHeight || pageColorHeightRef.current || DEFAULT_PAGE_H;
+              const naturalW = htmlImg.naturalWidth || pageColorWidthRef.current || DEFAULT_PAGE_W;
+              const naturalH = htmlImg.naturalHeight || pageColorHeightRef.current || DEFAULT_PAGE_H;
 
-            const bgImg = new FabricImage(htmlImg, {
-              originX: 'left',
-              originY: 'top',
-              left: 0,
-              top: 0,
-              scaleX: 1,
-              scaleY: 1,
-              selectable: false,
-              evented: false,
-            });
-            bgImg.setCoords();
+              const bgImg = new FabricImage(htmlImg, {
+                originX: 'left',
+                originY: 'top',
+                left: 0,
+                top: 0,
+                scaleX: 1,
+                scaleY: 1,
+                selectable: false,
+                evented: false,
+              });
+              bgImg.setCoords();
 
-            canvas.backgroundImage = bgImg;
-            pageSizeRef.current = { width: naturalW, height: naturalH };
+              canvas.backgroundImage = bgImg;
+              pageSizeRef.current = { width: naturalW, height: naturalH };
+            } catch (imgErr) {
+              if (runId !== hydrationRunIdRef.current || fabricRef.current !== canvas) return;
+              console.warn('Could not load color background image; falling back to blank canvas:', imgErr);
+              canvas.backgroundImage = undefined;
+              pageSizeRef.current = {
+                width: pageColorWidthRef.current || DEFAULT_PAGE_W,
+                height: pageColorHeightRef.current || DEFAULT_PAGE_H,
+              };
+            }
           } else {
             canvas.backgroundImage = undefined;
             pageSizeRef.current = { width: DEFAULT_PAGE_W, height: DEFAULT_PAGE_H };

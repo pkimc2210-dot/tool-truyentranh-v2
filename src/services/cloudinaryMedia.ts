@@ -1,4 +1,4 @@
-import { getMediaSrcAsDataUrl } from './mediaStore';
+import { dataUrlToBlob, getMediaSrcAsDataUrl } from './mediaStore';
 
 export interface CloudinaryUploadResult {
   secureUrl: string;
@@ -8,12 +8,14 @@ export interface CloudinaryUploadResult {
   bytes: number;
 }
 
-export interface WebPCompressionResult {
+export interface EncodedImageResult {
   blob: Blob;
   width: number;
   height: number;
   mimeType: string;
 }
+
+export type WebPCompressionResult = EncodedImageResult;
 
 export function getCloudinaryConfig(): { cloudName: string; uploadPreset: string } {
   const cloudName = String(import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
@@ -46,51 +48,55 @@ export function slugifySegment(input: string, fallback = 'untitled'): string {
 
 function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
+    const isRemoteHttp = src.startsWith('https://') || src.startsWith('http://');
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (isRemoteHttp) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Không thể đọc ảnh nguồn để nén sang WebP.'));
+    img.onerror = () => reject(new Error('Không thể đọc ảnh nguồn để xuất định dạng PNG.'));
     img.src = src;
   });
 }
 
-/**
- * Compresses any image source (data URL, idb:, Blob, File, or safe URL) into WebP (quality 0.85)
- * right inside the browser using the HTML5 Canvas API before uploading to Cloudinary.
- */
-export async function compressImageToWebP(
-  source: string | Blob | File,
-  options?: { quality?: number; maxDimension?: number; preserveTransparencyPng?: boolean }
-): Promise<WebPCompressionResult> {
-  const quality = options?.quality ?? 0.85;
-  const maxDimension = options?.maxDimension ?? 2200;
-
-  let tempObjectUrl: string | null = null;
-  let loadableSrc = '';
-
+async function resolveSourceForEncoding(
+  source: string | Blob | File
+): Promise<{ loadableSrc: string; tempObjectUrl: string | null; originalBlob?: Blob }> {
   if (source instanceof Blob) {
-    tempObjectUrl = URL.createObjectURL(source);
-    loadableSrc = tempObjectUrl;
-  } else {
-    const trimmed = source.trim();
-    if (!trimmed) {
-      throw new Error('Ảnh nguồn đang trống.');
-    }
-    if (
-      trimmed.startsWith('data:image/') ||
-      trimmed.startsWith('blob:') ||
-      trimmed.startsWith('https://') ||
-      trimmed.startsWith('http://')
-    ) {
-      loadableSrc = trimmed;
-    } else {
-      const resolvedDataUrl = await getMediaSrcAsDataUrl(trimmed);
-      if (!resolvedDataUrl) {
-        throw new Error('Không thể giải mã ảnh cục bộ để nén WebP.');
-      }
-      loadableSrc = resolvedDataUrl;
-    }
+    const tempObjectUrl = URL.createObjectURL(source);
+    return { loadableSrc: tempObjectUrl, tempObjectUrl, originalBlob: source };
   }
+
+  const trimmed = source.trim();
+  if (!trimmed) {
+    throw new Error('Ảnh nguồn đang trống.');
+  }
+
+  if (
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://')
+  ) {
+    return { loadableSrc: trimmed, tempObjectUrl: null };
+  }
+
+  const resolvedDataUrl = await getMediaSrcAsDataUrl(trimmed);
+  if (!resolvedDataUrl) {
+    throw new Error('Không thể giải mã ảnh cục bộ để xuất PNG.');
+  }
+  return { loadableSrc: resolvedDataUrl, tempObjectUrl: null };
+}
+
+/**
+ * Converts any image source into lossless PNG (`image/png`) while strictly preserving
+ * 100% original native pixel dimensions (ZERO resizing, ZERO lossy compression)
+ * so dialogue text inside comic bubbles stays razor-sharp when zoomed in.
+ */
+export async function encodeImageToLosslessPng(
+  source: string | Blob | File
+): Promise<EncodedImageResult> {
+  const { loadableSrc, tempObjectUrl, originalBlob } = await resolveSourceForEncoding(source);
 
   try {
     const img = await loadImageElement(loadableSrc);
@@ -100,60 +106,71 @@ export async function compressImageToWebP(
       throw new Error('Kích thước ảnh không hợp lệ.');
     }
 
-    const maxSide = Math.max(naturalW, naturalH);
-    const scale = maxSide > maxDimension ? maxDimension / maxSide : 1;
-    const targetW = Math.max(1, Math.round(naturalW * scale));
-    const targetH = Math.max(1, Math.round(naturalH * scale));
+    // Fast-path: preserve exact lossless PNG bytes untouched if already PNG
+    if (originalBlob && originalBlob.type === 'image/png' && originalBlob.size > 0) {
+      return {
+        blob: originalBlob,
+        width: naturalW,
+        height: naturalH,
+        mimeType: 'image/png',
+      };
+    }
+    if (loadableSrc.startsWith('data:image/png;')) {
+      const pngBlob = await dataUrlToBlob(loadableSrc);
+      if (pngBlob.size > 0) {
+        return {
+          blob: pngBlob,
+          width: naturalW,
+          height: naturalH,
+          mimeType: 'image/png',
+        };
+      }
+    }
 
+    // Re-encode non-PNG sources at exact 1:1 original resolution as lossless image/png
     const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
+    canvas.width = naturalW;
+    canvas.height = naturalH;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('Trình duyệt không hỗ trợ Canvas 2D để nén ảnh.');
+      throw new Error('Trình duyệt không hỗ trợ Canvas 2D để xuất ảnh PNG.');
     }
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, targetW, targetH);
+    ctx.drawImage(img, 0, 0, naturalW, naturalH);
 
-    const targetMime = options?.preserveTransparencyPng ? 'image/png' : 'image/webp';
     const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (result) => {
-          if (result && result.size > 0) {
-            resolve(result);
-            return;
-          }
-          // Fallback to JPEG if browser lacks WebP encoder
-          canvas.toBlob(
-            (fallback) => {
-              if (!fallback) {
-                reject(new Error('Không thể nén ảnh bằng Canvas API.'));
-                return;
-              }
-              resolve(fallback);
-            },
-            'image/jpeg',
-            quality
-          );
-        },
-        targetMime,
-        targetMime === 'image/png' ? undefined : quality
-      );
+      canvas.toBlob((result) => {
+        if (!result || result.size === 0) {
+          reject(new Error('Không thể xuất ảnh định dạng PNG không nén mất dữ liệu.'));
+          return;
+        }
+        resolve(result);
+      }, 'image/png');
     });
 
     return {
       blob,
-      width: targetW,
-      height: targetH,
-      mimeType: blob.type || targetMime,
+      width: naturalW,
+      height: naturalH,
+      mimeType: 'image/png',
     };
   } finally {
     if (tempObjectUrl) {
       URL.revokeObjectURL(tempObjectUrl);
     }
   }
+}
+
+/**
+ * Legacy helper retained for compatibility; defaults to lossless PNG at full native resolution.
+ */
+export async function compressImageToWebP(
+  source: string | Blob | File,
+  _options?: { quality?: number; maxDimension?: number; preserveTransparencyPng?: boolean }
+): Promise<EncodedImageResult> {
+  return encodeImageToLosslessPng(source);
 }
 
 async function postToCloudinary(params: {
@@ -216,7 +233,8 @@ async function postToCloudinary(params: {
 }
 
 /**
- * Compresses a comic page to WebP (0.85) in browser and uploads to Cloudinary using Unsigned Upload Preset.
+ * Encodes a comic page as lossless PNG (`image/png`) at 100% original native resolution
+ * (no downscaling / no lossy compression) and uploads to Cloudinary using Unsigned Upload Preset.
  * Folder/Asset path format: `truyentranh/{story_slug}/{chapter_slug}/trang_{page_number}_{timestamp}`
  */
 export async function uploadComicPageToCloudinary(params: {
@@ -224,7 +242,6 @@ export async function uploadComicPageToCloudinary(params: {
   storySlug: string;
   chapterSlug: string;
   pageNumber: number;
-  quality?: number;
 }): Promise<CloudinaryUploadResult> {
   // Preserve already-hosted HTTPS images (e.g., existing Cloudinary links) without re-uploading
   if (
@@ -247,42 +264,33 @@ export async function uploadComicPageToCloudinary(params: {
   const safePageNum = Math.max(1, Math.floor(params.pageNumber || 1));
   const timestamp = Date.now();
 
-  const compressed = await compressImageToWebP(params.source, {
-    quality: params.quality ?? 0.85,
-    maxDimension: 2200,
-  });
-
-  const ext = compressed.mimeType.includes('webp')
-    ? 'webp'
-    : compressed.mimeType.includes('png')
-      ? 'png'
-      : 'jpg';
+  const encoded = await encodeImageToLosslessPng(params.source);
 
   const folder = `truyentranh/${cleanStorySlug}/${cleanChapterSlug}`;
   const publicId = `trang_${safePageNum}_${timestamp}`;
 
   const uploaded = await postToCloudinary({
-    blob: compressed.blob,
+    blob: encoded.blob,
     folder,
     publicId,
-    fileName: `${publicId}.${ext}`,
+    fileName: `${publicId}.png`,
   });
 
   return {
     ...uploaded,
-    width: uploaded.width || compressed.width,
-    height: uploaded.height || compressed.height,
+    width: uploaded.width || encoded.width,
+    height: uploaded.height || encoded.height,
   };
 }
 
 /**
- * Compresses and uploads a story cover / chapter thumbnail / watermark asset to Cloudinary.
+ * Uploads a story cover / chapter thumbnail / watermark / studio asset to Cloudinary
+ * as lossless PNG (`image/png`) at 100% original resolution without resizing.
  */
 export async function uploadAssetToCloudinary(params: {
   source: string | Blob | File;
   storySlug?: string;
   assetKind: 'cover' | 'thumbnail' | 'watermark' | 'studio';
-  quality?: number;
 }): Promise<CloudinaryUploadResult> {
   if (
     typeof params.source === 'string' &&
@@ -301,33 +309,22 @@ export async function uploadAssetToCloudinary(params: {
 
   const cleanStorySlug = slugifySegment(params.storySlug || 'chung', 'chung');
   const timestamp = Date.now();
-  const isWatermark = params.assetKind === 'watermark';
 
-  const compressed = await compressImageToWebP(params.source, {
-    quality: params.quality ?? 0.85,
-    maxDimension: params.assetKind === 'cover' ? 1200 : isWatermark ? 900 : 1800,
-    preserveTransparencyPng: isWatermark,
-  });
-
-  const ext = compressed.mimeType.includes('png')
-    ? 'png'
-    : compressed.mimeType.includes('webp')
-      ? 'webp'
-      : 'jpg';
+  const encoded = await encodeImageToLosslessPng(params.source);
 
   const folder = `truyentranh/${cleanStorySlug}/${params.assetKind}`;
   const publicId = `${params.assetKind}_${timestamp}`;
 
   const uploaded = await postToCloudinary({
-    blob: compressed.blob,
+    blob: encoded.blob,
     folder,
     publicId,
-    fileName: `${publicId}.${ext}`,
+    fileName: `${publicId}.png`,
   });
 
   return {
     ...uploaded,
-    width: uploaded.width || compressed.width,
-    height: uploaded.height || compressed.height,
+    width: uploaded.width || encoded.width,
+    height: uploaded.height || encoded.height,
   };
 }

@@ -379,9 +379,20 @@ export function TypesetterStudio({
 
     const nextTitle = serverState.seriesTitle || 'Bộ Truyện Tranh Mới';
     const nextNaming = serverState.pageNaming || DEFAULT_PAGE_NAMING;
+    const localById = new Map(pagesRef.current.map((lp) => [lp.id, lp]));
     const nextPages =
       Array.isArray(serverState.pages) && serverState.pages.length > 0
-        ? serverState.pages
+        ? serverState.pages.map((sp) => {
+            const localMatch = localById.get(sp.id);
+            if (!localMatch) return sp;
+            return {
+              ...sp,
+              sourceImageUrl: sp.sourceImageUrl || localMatch.sourceImageUrl || null,
+              colorImageUrl: sp.colorImageUrl || localMatch.colorImageUrl || null,
+              renderedCleanDataUrl: sp.renderedCleanDataUrl || localMatch.renderedCleanDataUrl || null,
+              renderedThumbDataUrl: sp.renderedThumbDataUrl || localMatch.renderedThumbDataUrl || null,
+            };
+          })
         : [INITIAL_PAGE];
     const nextActiveId = nextPages.some((p) => p.id === serverState.activePageId)
       ? serverState.activePageId
@@ -697,7 +708,7 @@ export function TypesetterStudio({
     }
   }, [authToken, applySyncedServerState, pushStudioStateToCloud, showToast, snapshotActivePageCanvas]);
 
-  // Strict 6-step Append-Only Publish from StickyTargetBar -> Supabase + Cloudinary WebP (0.85)
+  // Strict 6-step Append-Only Publish from StickyTargetBar -> Supabase + Cloudinary Lossless PNG (original resolution)
   const handleStrictAppendCurrentPage = useCallback(
     async (target: StickyTargetWorkspace) => {
       if (isStickyPushing) return;
@@ -733,7 +744,7 @@ export function TypesetterStudio({
 
         const dims = await measureImageDimensions(renderedDataUrl);
 
-        // Steps 2–5: Query Supabase MAX(page_order) -> nextPageOrder -> compress WebP 0.85 -> Cloudinary -> INSERT
+        // Steps 2–5: Query Supabase MAX(page_order) -> nextPageOrder -> lossless PNG (original resolution) -> Cloudinary -> INSERT
         const result = await appendPagesToChapterInSupabase({
           storyTitle: target.activeStoryTitle,
           storySlug: target.activeStorySlug,

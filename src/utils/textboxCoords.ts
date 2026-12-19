@@ -17,9 +17,20 @@ export interface ComicTextbox extends Textbox {
  */
 export function loadHtmlImageDecoded(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    const trimmed = typeof src === 'string' ? src.trim() : '';
+    if (
+      !trimmed ||
+      trimmed.startsWith('gdrive:') ||
+      trimmed.startsWith('fs:') ||
+      trimmed.startsWith('idb:')
+    ) {
+      reject(new Error('Không thể tải ảnh nền màu.'));
+      return;
+    }
+
+    const isRemoteHttp = trimmed.startsWith('https://') || trimmed.startsWith('http://');
+
+    const finishLoad = (img: HTMLImageElement) => {
       if (typeof img.decode === 'function') {
         img
           .decode()
@@ -29,8 +40,24 @@ export function loadHtmlImageDecoded(src: string): Promise<HTMLImageElement> {
         resolve(img);
       }
     };
-    img.onerror = () => reject(new Error('Không thể tải ảnh nền màu.'));
-    img.src = src;
+
+    const img = new Image();
+    if (isRemoteHttp) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => finishLoad(img);
+    img.onerror = () => {
+      if (isRemoteHttp && img.crossOrigin) {
+        // Retry once without crossOrigin in case a third-party image host omits CORS headers
+        const fallbackImg = new Image();
+        fallbackImg.onload = () => finishLoad(fallbackImg);
+        fallbackImg.onerror = () => reject(new Error('Không thể tải ảnh nền màu.'));
+        fallbackImg.src = trimmed;
+        return;
+      }
+      reject(new Error('Không thể tải ảnh nền màu.'));
+    };
+    img.src = trimmed;
   });
 }
 

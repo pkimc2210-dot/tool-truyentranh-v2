@@ -168,7 +168,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
               <div className="min-w-0">
                 <h2 className="text-sm font-bold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-2 flex-wrap">
-                  <span>Kho Ảnh Cloudinary (WebP 0.85) &amp; Cơ Sở Dữ Liệu Supabase</span>
+                  <span>Kho Ảnh Cloudinary (PNG Nguyên Gốc) &amp; Cơ Sở Dữ Liệu Supabase</span>
                   <span
                     className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${
                       cloudReady
@@ -181,7 +181,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </h2>
                 <p className="text-xs text-[#475569] dark:text-[#CBD5E1] mt-0.5 leading-relaxed">
                   {cloudReady
-                    ? 'Ảnh truyện được tự động nén WebP (0.85) trước khi lưu lên Cloudinary theo thư mục truyentranh/{story}/{chapter} và đồng bộ nối tiếp an toàn qua 3 bảng Supabase (stories, chapters, pages).'
+                    ? 'Ảnh truyện sau dàn chữ được giữ nguyên độ phân giải gốc và xuất định dạng PNG không nén mất dữ liệu (image/png) lên Cloudinary theo thư mục truyentranh/{story}/{chapter}, đồng bộ nối tiếp an toàn qua 3 bảng Supabase.'
                     : 'Khi triển khai lên Cloudflare Pages hoặc Vercel, hãy cấu hình đủ 4 biến môi trường (VITE_CLOUDINARY_CLOUD_NAME, VITE_CLOUDINARY_UPLOAD_PRESET, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) và chạy file supabase_schema.sql.'}
                 </p>
               </div>
