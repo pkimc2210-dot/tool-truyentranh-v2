@@ -1,0 +1,128 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+    margin: 0;
+    padding: 0;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  html {
+    background-color: #F8FAFC;
+    color: #0F172A;
+  }
+
+  html.dark {
+    background-color: #0B1120;
+    color: #F8FAFC;
+  }
+}
+
+.font-display {
+  font-family: 'Playfair Display', Georgia, 'Times New Roman', serif;
+}
+
+.font-mono-tabular {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-checkerboard {
+  background-color: #0B0C0E;
+  background-image:
+    linear-gradient(45deg, #131519 25%, transparent 25%),
+    linear-gradient(-45deg, #131519 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #131519 75%),
+    linear-gradient(-45deg, transparent 75%, #131519 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+
+/* Hide horizontal scrollbar on compact filter/range tabs */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Mobile bottom safe area inset */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Reader image protection */
+.reader-protected-img {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+/* Adaptive Light & Dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.38);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #2E323B;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #434956;
+}
+
+/* Remove number input arrows for compact studio numeric controls */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
+}
+
+/* 1-second glowing amber border pulse when a page jumps to a new slot */
+@keyframes pageJumpFlash {
+  0% {
+    box-shadow: 0 0 0 2px #F59E0B, 0 0 18px rgba(245, 158, 11, 0.85);
+    border-color: #FBBF24;
+  }
+  25% {
+    box-shadow: 0 0 0 3px #FBBF24, 0 0 24px rgba(245, 158, 11, 0.95);
+    border-color: #FDE68A;
+  }
+  55% {
+    box-shadow: 0 0 0 2px #F59E0B, 0 0 14px rgba(245, 158, 11, 0.65);
+    border-color: #F59E0B;
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+}
+
+.animate-page-jump-flash {
+  animation: pageJumpFlash 1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

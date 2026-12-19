@@ -1,0 +1,6 @@
+.data
+dev-dist
+.git
+*.log
+security_spec.md
+eslint.config.js

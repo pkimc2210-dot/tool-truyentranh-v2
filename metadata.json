@@ -1,0 +1,6 @@
+{
+  "name": "Comic Typesetter Pro",
+  "description": "Công cụ bóc tách chữ truyện tranh tiếng Việt bằng Gemini AI và dàn chữ chuyên nghiệp lên trang truyện màu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

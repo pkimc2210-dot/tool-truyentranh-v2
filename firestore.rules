@@ -1,0 +1,460 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 3
+        && request.auth.token.email.size() <= 254
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email.lower() in [
+          'pkimc2210@gmail.com',
+          'ngannamsongnilevanchay@gmail.com'
+        ]
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidGrantId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 200 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function emailToSlug(email) {
+      return email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function hasChapterGrant(comicId, chapterNumber) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/chapter_grants/$(comicId + '__ch' + string(chapterNumber) + '__' + emailToSlug(request.auth.token.email)));
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'name', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'name', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.role in ['reader', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComic(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'author', 'coverUrl', 'description', 'genres',
+          'status', 'isPrivateVip', 'isHot', 'isHidden', 'views', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'author', 'coverUrl', 'description', 'genres',
+          'status', 'isPrivateVip', 'isHot', 'isHidden', 'views', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.author is string && data.author.size() <= 160
+        && data.coverUrl is string && data.coverUrl.size() <= 500
+        && data.description is string && data.description.size() <= 5000
+        && data.genres is list && data.genres.size() <= 15
+        && (data.genres.size() == 0 || (data.genres[0] is string && data.genres[0].size() <= 60))
+        && data.status in ['ongoing', 'completed']
+        && data.isPrivateVip is bool
+        && data.isHot is bool
+        && data.isHidden is bool
+        && data.views is number && data.views >= 0 && data.views <= 1000000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChapterMeta(data) {
+      return data.keys().hasAll([
+          'id', 'comicId', 'chapterNumber', 'title', 'thumbnailUrl', 'pageCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'comicId', 'chapterNumber', 'title', 'thumbnailUrl', 'pageCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.comicId)
+        && data.chapterNumber is number && data.chapterNumber >= 1 && data.chapterNumber <= 10000
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
+        && data.pageCount is number && data.pageCount >= 0 && data.pageCount <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChapterContent(data) {
+      return data.keys().hasAll(['id', 'comicId', 'chapterNumber', 'pages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'comicId', 'chapterNumber', 'pages', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.comicId)
+        && data.chapterNumber is number && data.chapterNumber >= 1 && data.chapterNumber <= 10000
+        && data.pages is list && data.pages.size() <= 600
+        && (data.pages.size() == 0 || data.pages[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChapterGrant(data) {
+      return data.keys().hasAll(['id', 'comicId', 'chapterNumber', 'email', 'grantedByUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'comicId', 'chapterNumber', 'email', 'grantedByUid', 'createdAt'])
+        && isValidGrantId(data.id)
+        && isValidId(data.comicId)
+        && data.chapterNumber is number && data.chapterNumber >= 1 && data.chapterNumber <= 10000
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && isValidId(data.grantedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMediaAssetMeta(data) {
+      return data.keys().hasAll([
+          'id', 'mimeType', 'chunkCount', 'totalBytes', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'mimeType', 'chunkCount', 'totalBytes', 'visibility', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.mimeType is string && data.mimeType.size() >= 5 && data.mimeType.size() <= 64
+        && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 30
+        && data.totalBytes is number && data.totalBytes >= 1 && data.totalBytes <= 12000000
+        && data.visibility in ['public', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaAssetChunk(data) {
+      return data.keys().hasAll(['assetId', 'index', 'data', 'createdAt'])
+        && data.keys().hasOnly(['assetId', 'index', 'data', 'createdAt'])
+        && isValidId(data.assetId)
+        && data.index is number && data.index >= 0 && data.index <= 30
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 450000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStudioWorkspaceMeta(data) {
+      return data.keys().hasAll(['seriesTitle', 'activePageId', 'pageOrder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'seriesTitle', 'pageNaming', 'activePageId', 'pageOrder',
+          'defaultFontPref', 'customFonts', 'createdAt', 'updatedAt'
+        ])
+        && data.seriesTitle is string && data.seriesTitle.size() <= 200
+        && data.activePageId is string && data.activePageId.size() <= 128
+        && data.pageOrder is list && data.pageOrder.size() <= 600
+        && (data.pageOrder.size() == 0 || (data.pageOrder[0] is string && data.pageOrder[0].size() <= 128))
+        && (!('pageNaming' in data) || data.pageNaming is map)
+        && (!('defaultFontPref' in data) || data.defaultFontPref is map)
+        && (!('customFonts' in data) || (data.customFonts is list && data.customFonts.size() <= 20))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudioPage(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'orderIndex', 'isCompleted', 'readingDirection',
+          'dialogues', 'canvasObjects', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'name', 'orderIndex', 'isCompleted', 'isDoubleSpread', 'completedAt',
+          'renderedCleanDataUrl', 'renderedThumbDataUrl',
+          'sourceImageUrl', 'sourceFileName', 'sourceRotation',
+          'colorImageUrl', 'colorFileName', 'colorWidth', 'colorHeight',
+          'bgTransform', 'dialogues', 'readingDirection', 'canvasObjects',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.orderIndex is number && data.orderIndex >= 0 && data.orderIndex <= 10000
+        && data.isCompleted is bool
+        && (!('isDoubleSpread' in data) || data.isDoubleSpread is bool)
+        && (!('completedAt' in data) || data.completedAt is number)
+        && (!('renderedCleanDataUrl' in data) || (data.renderedCleanDataUrl is string && data.renderedCleanDataUrl.size() <= 500))
+        && (!('renderedThumbDataUrl' in data) || (data.renderedThumbDataUrl is string && data.renderedThumbDataUrl.size() <= 500))
+        && (!('sourceImageUrl' in data) || (data.sourceImageUrl is string && data.sourceImageUrl.size() <= 500))
+        && (!('sourceFileName' in data) || (data.sourceFileName is string && data.sourceFileName.size() <= 200))
+        && (!('sourceRotation' in data) || data.sourceRotation is number)
+        && (!('colorImageUrl' in data) || (data.colorImageUrl is string && data.colorImageUrl.size() <= 500))
+        && (!('colorFileName' in data) || (data.colorFileName is string && data.colorFileName.size() <= 200))
+        && (!('colorWidth' in data) || data.colorWidth is number)
+        && (!('colorHeight' in data) || data.colorHeight is number)
+        && (!('bgTransform' in data) || data.bgTransform is map)
+        && data.dialogues is list && data.dialogues.size() <= 200
+        && (data.dialogues.size() == 0 || data.dialogues[0] is map)
+        && data.readingDirection in ['rtl', 'ltr']
+        && data.canvasObjects is list && data.canvasObjects.size() <= 200
+        && (data.canvasObjects.size() == 0 || data.canvasObjects[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWatermarkConfig(data) {
+      return data.keys().hasAll([
+          'src', 'scalePercent', 'opacityPercent', 'posXPercent', 'posYPercent', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'src', 'rawSrc', 'processedSrc', 'fileName', 'removeBackground', 'bgTolerance',
+          'scalePercent', 'opacityPercent', 'posXPercent', 'posYPercent', 'updatedAt'
+        ])
+        && data.src is string && data.src.size() <= 500
+        && (!('rawSrc' in data) || (data.rawSrc is string && data.rawSrc.size() <= 500))
+        && (!('processedSrc' in data) || (data.processedSrc is string && data.processedSrc.size() <= 500))
+        && (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200))
+        && (!('removeBackground' in data) || data.removeBackground is bool)
+        && (!('bgTolerance' in data) || (data.bgTolerance is number && data.bgTolerance >= 0 && data.bgTolerance <= 255))
+        && data.scalePercent is number && data.scalePercent >= 5 && data.scalePercent <= 100
+        && data.opacityPercent is number && data.opacityPercent >= 5 && data.opacityPercent <= 100
+        && data.posXPercent is number && data.posXPercent >= 0 && data.posXPercent <= 100
+        && data.posYPercent is number && data.posYPercent >= 0 && data.posYPercent <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(uid) && isValidAdminRecord(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() && isValidId(uid) && isValidUserProfile(incoming())
+        && request.auth.uid == uid
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'reader' || isAdmin());
+      allow update: if isVerifiedUser() && isValidId(uid) && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'email', 'updatedAt'])
+          )
+          || (
+            request.auth.uid == uid
+            && incoming().role == existing().role
+            && incoming().email == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    match /comics/{comicId} {
+      allow get: if isValidId(comicId) && (isAdmin() || (resource != null && existing().isHidden == false));
+      allow list: if existing().isHidden == false || isAdmin();
+      allow create: if isAdmin() && isValidId(comicId) && isValidComic(incoming())
+        && incoming().id == comicId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(comicId) && isValidComic(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isAdmin()
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'author', 'coverUrl', 'description', 'genres',
+              'status', 'isPrivateVip', 'isHot', 'isHidden', 'views', 'updatedAt'
+            ])
+          )
+          || (
+            isVerifiedUser()
+            && existing().isHidden == false
+            && incoming().views == existing().views + 1
+            && incoming().updatedAt == existing().updatedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['views'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(comicId);
+
+      match /chapters/{chapterId} {
+        allow get: if isValidId(comicId) && isValidId(chapterId)
+          && (isAdmin() || get(/databases/$(database)/documents/comics/$(comicId)).data.isHidden == false);
+        allow list: if isAdmin() || get(/databases/$(database)/documents/comics/$(comicId)).data.isHidden == false;
+        allow create: if isAdmin() && isValidId(comicId) && isValidId(chapterId)
+          && isValidChapterMeta(incoming())
+          && incoming().id == chapterId
+          && incoming().comicId == comicId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/comics/$(comicId));
+        allow update: if isAdmin() && isValidId(comicId) && isValidId(chapterId)
+          && isValidChapterMeta(incoming())
+          && incoming().id == existing().id
+          && incoming().comicId == existing().comicId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'chapterNumber', 'title', 'thumbnailUrl', 'pageCount', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(comicId) && isValidId(chapterId);
+      }
+
+      match /chapter_contents/{chapterId} {
+        allow get: if isValidId(comicId) && isValidId(chapterId)
+          && (isAdmin() || (resource != null && hasChapterGrant(comicId, existing().chapterNumber)));
+        allow list: if isAdmin();
+        allow create: if isAdmin() && isValidId(comicId) && isValidId(chapterId)
+          && isValidChapterContent(incoming())
+          && incoming().id == chapterId
+          && incoming().comicId == comicId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/comics/$(comicId));
+        allow update: if isAdmin() && isValidId(comicId) && isValidId(chapterId)
+          && isValidChapterContent(incoming())
+          && incoming().id == existing().id
+          && incoming().comicId == existing().comicId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['chapterNumber', 'pages', 'updatedAt']);
+        allow delete: if isAdmin() && isValidId(comicId) && isValidId(chapterId);
+      }
+    }
+
+    match /chapter_grants/{grantId} {
+      allow get: if isValidGrantId(grantId)
+        && (isAdmin() || (isVerifiedUser() && resource != null && existing().email == request.auth.token.email.lower()));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().email == request.auth.token.email.lower());
+      allow create: if isAdmin() && isValidGrantId(grantId) && isValidChapterGrant(incoming())
+        && incoming().id == grantId
+        && incoming().grantedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/comics/$(incoming().comicId));
+      allow update: if false;
+      allow delete: if isAdmin() && isValidGrantId(grantId);
+    }
+
+    match /media_assets/{assetId} {
+      allow get: if isValidId(assetId) && (isAdmin() || (resource != null && existing().visibility == 'public'));
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(assetId) && isValidMediaAssetMeta(incoming())
+        && incoming().id == assetId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(assetId) && isValidMediaAssetMeta(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'mimeType', 'chunkCount', 'totalBytes', 'visibility', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(assetId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(assetId) && isValidId(chunkId)
+          && (isAdmin() || get(/databases/$(database)/documents/media_assets/$(assetId)).data.visibility == 'public');
+        allow list: if isAdmin()
+          || get(/databases/$(database)/documents/media_assets/$(assetId)).data.visibility == 'public';
+        allow create: if isAdmin() && isValidId(assetId) && isValidId(chunkId)
+          && isValidMediaAssetChunk(incoming())
+          && incoming().assetId == assetId
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/media_assets/$(assetId));
+        allow update: if isAdmin() && isValidId(assetId) && isValidId(chunkId)
+          && isValidMediaAssetChunk(incoming())
+          && incoming().assetId == existing().assetId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['index', 'data']);
+        allow delete: if isAdmin() && isValidId(assetId) && isValidId(chunkId);
+      }
+    }
+
+    match /studio_meta/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(docId) && isValidStudioWorkspaceMeta(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(docId) && isValidStudioWorkspaceMeta(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'seriesTitle', 'pageNaming', 'activePageId', 'pageOrder',
+          'defaultFontPref', 'customFonts', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    match /studio_pages/{pageId} {
+      allow get: if isValidId(pageId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(pageId) && isValidStudioPage(incoming())
+        && incoming().id == pageId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(pageId) && isValidStudioPage(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'orderIndex', 'isCompleted', 'isDoubleSpread', 'completedAt',
+          'renderedCleanDataUrl', 'renderedThumbDataUrl',
+          'sourceImageUrl', 'sourceFileName', 'sourceRotation',
+          'colorImageUrl', 'colorFileName', 'colorWidth', 'colorHeight',
+          'bgTransform', 'dialogues', 'readingDirection', 'canvasObjects',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(pageId);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'watermark';
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(configId) && isValidWatermarkConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(configId) && isValidWatermarkConfig(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'src', 'rawSrc', 'processedSrc', 'fileName', 'removeBackground', 'bgTolerance',
+          'scalePercent', 'opacityPercent', 'posXPercent', 'posYPercent', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(configId);
+    }
+  }
+}

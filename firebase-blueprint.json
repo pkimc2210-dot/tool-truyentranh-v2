@@ -1,0 +1,547 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "Admin Record",
+      "description": "Trusted administrator account mapped by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated reader or administrator profile (PII isolated to owner and admin).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["reader", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "name", "role", "createdAt", "updatedAt"]
+    },
+    "ComicSeries": {
+      "title": "Comic Series",
+      "description": "Comic series catalog record stored in the Royal Archive.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "author": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "coverUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 5000
+        },
+        "genres": {
+          "type": "array",
+          "description": "Up to 15 genre tags"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ongoing", "completed"]
+        },
+        "isPrivateVip": {
+          "type": "boolean"
+        },
+        "isHot": {
+          "type": "boolean"
+        },
+        "isHidden": {
+          "type": "boolean"
+        },
+        "views": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "author",
+        "coverUrl",
+        "description",
+        "genres",
+        "status",
+        "isPrivateVip",
+        "isHot",
+        "isHidden",
+        "views",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComicChapterMeta": {
+      "title": "Comic Chapter Metadata",
+      "description": "Public listing metadata for a comic chapter (excludes protected page image references).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "comicId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chapterNumber": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "pageCount": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "comicId",
+        "chapterNumber",
+        "title",
+        "thumbnailUrl",
+        "pageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComicChapterContent": {
+      "title": "Comic Chapter Protected Content",
+      "description": "Protected page descriptors for a chapter; accessible only to Admin or explicitly granted verified Gmail readers.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "comicId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chapterNumber": {
+          "type": "number"
+        },
+        "pages": {
+          "type": "array",
+          "description": "Ordered chapter page descriptors (max 250)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "comicId", "chapterNumber", "pages", "createdAt", "updatedAt"]
+    },
+    "ChapterGrant": {
+      "title": "Chapter Access Grant",
+      "description": "Per-Gmail permission record granting read access to one chapter of a comic.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "comicId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chapterNumber": {
+          "type": "number"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "grantedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "comicId", "chapterNumber", "email", "grantedByUid", "createdAt"]
+    },
+    "MediaAssetMeta": {
+      "title": "Media Asset Metadata",
+      "description": "Deduplicated WebP/PNG media descriptor stored across bounded chunks.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "totalBytes": {
+          "type": "number"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "mimeType",
+        "chunkCount",
+        "totalBytes",
+        "visibility",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaAssetChunk": {
+      "title": "Media Asset Chunk",
+      "description": "Base64 data slice (<= 450KB) belonging to a MediaAssetMeta parent.",
+      "type": "object",
+      "properties": {
+        "assetId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "number"
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 450000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["assetId", "index", "data", "createdAt"]
+    },
+    "StudioWorkspaceMeta": {
+      "title": "Studio Workspace Metadata",
+      "description": "Admin-only Typesetter Studio project metadata, page ordering, and typography preferences.",
+      "type": "object",
+      "properties": {
+        "seriesTitle": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "pageNaming": {
+          "type": "object"
+        },
+        "activePageId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "pageOrder": {
+          "type": "array",
+          "description": "Ordered list of Studio page IDs (max 500)"
+        },
+        "defaultFontPref": {
+          "type": "object"
+        },
+        "customFonts": {
+          "type": "array",
+          "description": "Custom uploaded font metadata (max 20)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["seriesTitle", "activePageId", "pageOrder", "createdAt", "updatedAt"]
+    },
+    "StudioPageDoc": {
+      "title": "Studio Page Document",
+      "description": "Admin-only Typesetter Studio page containing fs:<assetId> image refs, dialogues, and canvas objects.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "orderIndex": {
+          "type": "number"
+        },
+        "isCompleted": {
+          "type": "boolean"
+        },
+        "isDoubleSpread": {
+          "type": "boolean"
+        },
+        "completedAt": {
+          "type": "number"
+        },
+        "renderedCleanDataUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "renderedThumbDataUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "sourceImageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "sourceFileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "sourceRotation": {
+          "type": "number"
+        },
+        "colorImageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "colorFileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "colorWidth": {
+          "type": "number"
+        },
+        "colorHeight": {
+          "type": "number"
+        },
+        "bgTransform": {
+          "type": "object"
+        },
+        "dialogues": {
+          "type": "array",
+          "description": "Extracted dialogue boxes (max 200)"
+        },
+        "readingDirection": {
+          "type": "string",
+          "enum": ["rtl", "ltr"]
+        },
+        "canvasObjects": {
+          "type": "array",
+          "description": "Serialized Fabric.js textboxes (max 200)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "orderIndex",
+        "isCompleted",
+        "readingDirection",
+        "dialogues",
+        "canvasObjects",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WatermarkConfigDoc": {
+      "title": "Reader Watermark Configuration",
+      "description": "Admin-configured watermark overlay applied strictly for non-admin readers.",
+      "type": "object",
+      "properties": {
+        "src": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "rawSrc": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "processedSrc": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "removeBackground": {
+          "type": "boolean"
+        },
+        "bgTolerance": {
+          "type": "number"
+        },
+        "scalePercent": {
+          "type": "number"
+        },
+        "opacityPercent": {
+          "type": "number"
+        },
+        "posXPercent": {
+          "type": "number"
+        },
+        "posYPercent": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "src",
+        "scalePercent",
+        "opacityPercent",
+        "posXPercent",
+        "posYPercent",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin UID registry."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Registered reader and admin user profiles (strictly owner/admin readable)."
+    },
+    "/comics/{comicId}": {
+      "schema": { "$ref": "#/entities/ComicSeries" },
+      "description": "Comic series catalog."
+    },
+    "/comics/{comicId}/chapters/{chapterId}": {
+      "schema": { "$ref": "#/entities/ComicChapterMeta" },
+      "description": "Public chapter listing metadata for a comic."
+    },
+    "/comics/{comicId}/chapter_contents/{chapterId}": {
+      "schema": { "$ref": "#/entities/ComicChapterContent" },
+      "description": "Protected chapter pages; accessible only to Admin or verified Gmail users with a matching grant."
+    },
+    "/chapter_grants/{grantId}": {
+      "schema": { "$ref": "#/entities/ChapterGrant" },
+      "description": "Per-Gmail chapter access grants."
+    },
+    "/media_assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAssetMeta" },
+      "description": "Deduplicated WebP/PNG image metadata."
+    },
+    "/media_assets/{assetId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaAssetChunk" },
+      "description": "Bounded base64 slices belonging to a media asset."
+    },
+    "/studio_meta/{docId}": {
+      "schema": { "$ref": "#/entities/StudioWorkspaceMeta" },
+      "description": "Admin-only Typesetter Studio metadata and page order."
+    },
+    "/studio_pages/{pageId}": {
+      "schema": { "$ref": "#/entities/StudioPageDoc" },
+      "description": "Admin-only Typesetter Studio individual page documents."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/WatermarkConfigDoc" },
+      "description": "Global reader watermark configuration."
+    }
+  }
+}
