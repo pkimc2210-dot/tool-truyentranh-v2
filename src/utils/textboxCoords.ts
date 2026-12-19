@@ -196,6 +196,7 @@ export function createHydratedComicTextbox(
     strokeLineCap: 'round',
     strokeMiterLimit: 2,
     splitByGrapheme: false,
+    objectCaching: false,
     shadow: data.shadow
       ? new Shadow({ color: 'rgba(0,0,0,0.75)', blur: 8, offsetX: 2, offsetY: 3 })
       : null,

@@ -137,6 +137,7 @@ function applyTextboxVisualDefaults(tb: ComicTextbox) {
     strokeMiterLimit: 2,
     editable: true,
     splitByGrapheme: false,
+    objectCaching: false,
   });
 }
 
@@ -422,6 +423,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         width: container.clientWidth || 500,
         height: container.clientHeight || 600,
         backgroundColor: 'transparent',
+        enableRetinaScaling: true,
         preserveObjectStacking: true,
         selection: true,
         fireRightClick: true,
@@ -1736,10 +1738,19 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           {!stitchSession && (
             <div className="absolute bottom-2.5 left-2.5 right-2.5 z-20 flex items-end justify-between gap-2 pointer-events-none">
               {page.colorImageUrl ? (
-                <div className="flex items-center gap-1.5 min-w-0 max-w-[56%] text-[10px] text-[#9CA3AF]">
+                <div className="flex items-center gap-1.5 min-w-0 max-w-[62%] text-[10px] text-[#9CA3AF]">
                   <span className="bg-[#121316]/88 border border-[#2E323B] rounded px-2 py-1 font-mono-tabular shrink-0 text-[#D1D5DB]">
                     {page.colorWidth}×{page.colorHeight}
                   </span>
+                  {Math.max(page.colorWidth || 0, page.colorHeight || 0) > 0 &&
+                    Math.max(page.colorWidth || 0, page.colorHeight || 0) < 1000 && (
+                      <span
+                        title="Ảnh nền tải lên đang có độ phân giải nhỏ. Chữ gõ mới sẽ tự động nâng nét vector khi xuất PNG, còn ảnh/chữ cũ có sẵn trong ảnh nền cần bản scan gốc lớn hơn (từ 1200px trở lên) để phóng to không bị mờ."
+                        className="bg-amber-500/15 border border-amber-500/40 rounded px-2 py-1 text-amber-300 font-medium shrink-0"
+                      >
+                        Ảnh gốc nhỏ · Tự nâng nét chữ khi xuất PNG
+                      </span>
+                    )}
                   <span className="bg-[#121316]/88 border border-[#2E323B] rounded px-2 py-1 truncate hidden xl:inline-block">
                     {panMode
                       ? 'Kéo/Zoom Nền: Giữ chuột trái kéo ảnh · Lăn chuột Zoom'

@@ -53,6 +53,20 @@ export async function renderComicPageToDataUrl(
   const pageW = htmlImg.naturalWidth || page.colorWidth || 900;
   const pageH = htmlImg.naturalHeight || page.colorHeight || 1280;
 
+  // Never downscale! Keep 100% original resolution for high-res images (>= 1800px).
+  // If a low-res scan (< 1800px, e.g. 480x367) has typeset dialogue boxes, upscale the
+  // vector export canvas up to 3x (targeting >= 1800px longest side) so dialogue text
+  // is rasterized natively at crisp vector resolution instead of pixelated low-res pixels.
+  const hasTypesetText = Array.isArray(page.canvasObjects) && page.canvasObjects.length > 0;
+  const longestSide = Math.max(pageW, pageH);
+  const exportScale =
+    hasTypesetText && longestSide > 0 && longestSide < 1800
+      ? Math.min(3, Math.max(1, 1800 / longestSide))
+      : 1;
+
+  const outW = Math.max(1, Math.round(pageW * exportScale));
+  const outH = Math.max(1, Math.round(pageH * exportScale));
+
   const bgImg = new FabricImage(htmlImg, {
     originX: 'left',
     originY: 'top',
@@ -60,20 +74,24 @@ export async function renderComicPageToDataUrl(
     top: 0,
     scaleX: 1,
     scaleY: 1,
+    objectCaching: false,
   });
 
   const offscreenEl = document.createElement('canvas');
-  offscreenEl.width = pageW;
-  offscreenEl.height = pageH;
+  offscreenEl.width = outW;
+  offscreenEl.height = outH;
 
   const staticCanvas = new StaticCanvas(offscreenEl, {
-    width: pageW,
-    height: pageH,
+    width: outW,
+    height: outH,
     backgroundColor: '#FFFFFF',
     enableRetinaScaling: false,
   });
 
   try {
+    if (exportScale !== 1) {
+      staticCanvas.setZoom(exportScale);
+    }
     staticCanvas.backgroundImage = bgImg;
 
     for (const data of page.canvasObjects || []) {
@@ -84,25 +102,25 @@ export async function renderComicPageToDataUrl(
     staticCanvas.renderAll();
 
     const finalCanvas = document.createElement('canvas');
-    finalCanvas.width = pageW;
-    finalCanvas.height = pageH;
+    finalCanvas.width = outW;
+    finalCanvas.height = outH;
     const ctx = finalCanvas.getContext('2d');
     if (!ctx) return null;
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(offscreenEl, 0, 0, pageW, pageH);
+    ctx.drawImage(offscreenEl, 0, 0, outW, outH);
 
     if (options.includeWatermark) {
       const logoSrc = getActiveWatermarkSrc(options.watermarkConfig);
       if (logoSrc) {
         const logoImg = await loadHtmlImageDecoded(logoSrc);
-        const targetLogoW = (options.watermarkConfig.scalePercent / 100) * pageW;
+        const targetLogoW = (options.watermarkConfig.scalePercent / 100) * outW;
         const aspect = logoImg.naturalHeight / Math.max(1, logoImg.naturalWidth);
         const targetLogoH = targetLogoW * aspect;
 
-        const centerX = (options.watermarkConfig.posXPercent / 100) * pageW;
-        const centerY = (options.watermarkConfig.posYPercent / 100) * pageH;
+        const centerX = (options.watermarkConfig.posXPercent / 100) * outW;
+        const centerY = (options.watermarkConfig.posYPercent / 100) * outH;
 
         ctx.save();
         ctx.globalAlpha = Math.max(0.05, Math.min(1, options.watermarkConfig.opacityPercent / 100));
