@@ -130,8 +130,15 @@ interface TypesetterStudioProps {
   onToggleTheme: () => void;
   onSwitchToArchiveTab: (openAdmin?: boolean) => void;
   comics: ComicSeries[];
-  onAddComic: (comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>) => ComicSeries;
-  onSaveChapter: (comicId: string, chapter: ComicChapter, isNew: boolean) => void;
+  onAddComic: (
+    comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
+  ) => Promise<ComicSeries>;
+  onSaveChapter: (
+    comicId: string,
+    chapter: ComicChapter,
+    isNew: boolean,
+    onProgress?: (statusText: string) => void
+  ) => Promise<ComicChapter>;
   onOpenPublishedInArchive: (comicId: string, chapterNumber: number) => void;
   onStoryCreatedFromStudio: (comic: ComicSeries) => void;
   onChapterCreatedFromStudio: (storyId: string, chapter: ComicChapter) => void;
@@ -788,6 +795,7 @@ export function TypesetterStudio({
           err instanceof Error
             ? err.message
             : 'Lỗi kết nối máy chủ — đã dừng lưu để bảo vệ các trang cũ.';
+        console.error('[TypesetterStudio] Lỗi lưu & đẩy trang lên Supabase:', err);
         setStickyPushError(msg);
         showToast(msg);
       } finally {

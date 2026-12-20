@@ -8,17 +8,25 @@ export function getSupabaseConfig(): { url: string; anonKey: string } {
   return { url, anonKey };
 }
 
-export function isSupabaseConfigured(): boolean {
+export function getMissingSupabaseEnvVars(): string[] {
   const { url, anonKey } = getSupabaseConfig();
-  return Boolean(url && anonKey && /^https?:\/\//i.test(url));
+  const missing: string[] = [];
+  if (!url || !/^https?:\/\//i.test(url)) missing.push('VITE_SUPABASE_URL');
+  if (!anonKey) missing.push('VITE_SUPABASE_ANON_KEY');
+  return missing;
+}
+
+export function isSupabaseConfigured(): boolean {
+  return getMissingSupabaseEnvVars().length === 0;
 }
 
 export function getSupabaseClient(): SupabaseClient {
   const { url, anonKey } = getSupabaseConfig();
-  if (!url || !anonKey) {
-    throw new Error(
-      'Chưa cấu hình Supabase (VITE_SUPABASE_URL và VITE_SUPABASE_ANON_KEY trong biến môi trường).'
-    );
+  const missing = getMissingSupabaseEnvVars();
+  if (missing.length > 0) {
+    const message = `Chưa cấu hình đầy đủ biến môi trường Supabase (${missing.join(', ')}). Hãy kiểm tra lại biến môi trường trên Cloudflare Pages / Vercel hoặc file .env.`;
+    console.error('[Supabase Config Error]', { missing, hasUrl: Boolean(url), hasAnonKey: Boolean(anonKey) });
+    throw new Error(message);
   }
   if (!cachedClient) {
     cachedClient = createClient(url, anonKey, {
@@ -30,3 +38,4 @@ export function getSupabaseClient(): SupabaseClient {
   }
   return cachedClient;
 }
+

@@ -1,12 +1,13 @@
 import type { ComicChapter, ComicPage, ComicSeries, ComicStatus, PageOrientation } from '../types/archive';
 import {
+  getCloudinaryConfig,
   isCloudinaryConfigured,
   slugifySegment,
   uploadAssetToCloudinary,
   uploadComicPageToCloudinary,
 } from './cloudinaryMedia';
 import { detectOrientation } from './mediaStore';
-import { getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
+import { getSupabaseClient } from './supabaseClient';
 
 export interface SupabaseStoryRow {
   id: string;
@@ -63,6 +64,106 @@ export interface AppendPagesResult {
   nextPageOrder: number;
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string | undefined | null): boolean {
+  return typeof value === 'string' && UUID_REGEX.test(value.trim());
+}
+
+interface PostgrestLikeError {
+  code?: string;
+  message?: string;
+  details?: string | null;
+  hint?: string | null;
+  status?: number;
+}
+
+/**
+ * Formats Supabase/PostgREST errors into actionable Vietnamese error messages
+ * AND always prints complete diagnostic details to console.error.
+ */
+export function formatSupabaseError(action: string, error: unknown): Error {
+  const errObj = (error && typeof error === 'object' ? error : {}) as PostgrestLikeError;
+  const code = String(errObj.code || '');
+  const rawMessage =
+    error instanceof Error
+      ? error.message
+      : typeof errObj.message === 'string' && errObj.message
+        ? errObj.message
+        : String(error || 'Lỗi không xác định');
+  const details = errObj.details ? ` | Chi tiết: ${errObj.details}` : '';
+  const hint = errObj.hint ? ` | Gợi ý: ${errObj.hint}` : '';
+
+  console.error(`[Supabase Error] ${action}:`, {
+    code: code || undefined,
+    message: rawMessage,
+    details: errObj.details || undefined,
+    hint: errObj.hint || undefined,
+    raw: error,
+  });
+
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    code === '42501' ||
+    lower.includes('row-level security') ||
+    lower.includes('permission denied') ||
+    lower.includes('new row violates row-level security')
+  ) {
+    return new Error(
+      `${action} bị chặn bởi quyền RLS trên Supabase (mã ${code || 'RLS'}). Hãy mở Supabase SQL Editor và chạy lại phần CREATE POLICY trong file supabase_schema.sql. (${rawMessage})`
+    );
+  }
+
+  if (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    lower.includes('could not find the table') ||
+    lower.includes('does not exist')
+  ) {
+    return new Error(
+      `${action} thất bại vì thiếu bảng hoặc cột trên Supabase (mã ${code || 'SCHEMA'}). Hãy chạy toàn bộ file supabase_schema.sql trong Supabase SQL Editor. (${rawMessage})`
+    );
+  }
+
+  if (code === '22P02' || lower.includes('invalid input syntax for type uuid')) {
+    return new Error(
+      `${action} thất bại do mã định danh (UUID) không hợp lệ trên Supabase (mã 22P02). Hãy tải lại trang để đồng bộ lại danh sách truyện từ máy chủ. (${rawMessage})`
+    );
+  }
+
+  if (code === '23505' || lower.includes('duplicate key value')) {
+    return new Error(
+      `${action} thất bại do bị trùng dữ liệu (số tập hoặc thứ tự trang đã tồn tại trên Supabase, mã 23505). (${rawMessage})`
+    );
+  }
+
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('load failed')) {
+    return new Error(
+      `${action} thất bại do không thể kết nối máy chủ Supabase. Hãy kiểm tra kết nối mạng và biến VITE_SUPABASE_URL. (${rawMessage})`
+    );
+  }
+
+  const codeTag = code ? ` [Mã ${code}]` : '';
+  return new Error(`${action} thất bại trên Supabase${codeTag}: ${rawMessage}${details}${hint}`);
+}
+
+function requireCloudinaryForLocalUpload(contextLabel: string): void {
+  if (isCloudinaryConfigured()) return;
+  const { cloudName, uploadPreset } = getCloudinaryConfig();
+  const missing: string[] = [];
+  if (!cloudName) missing.push('VITE_CLOUDINARY_CLOUD_NAME');
+  if (!uploadPreset) missing.push('VITE_CLOUDINARY_UPLOAD_PRESET');
+  const message = `Không thể ${contextLabel} vì chưa cấu hình Cloudinary (${missing.join(', ')}). Ảnh phải được tải lên Cloudinary dưới dạng PNG nguyên gốc để đồng bộ giữa máy tính và điện thoại.`;
+  console.error('[Cloudinary Config Error]', { contextLabel, missing });
+  throw new Error(message);
+}
+
+function isLocalMediaSource(src: string | undefined | null): boolean {
+  if (!src) return false;
+  return !src.startsWith('http://') && !src.startsWith('https://') && !src.startsWith('/assets/');
+}
+
 function mapPageRow(row: SupabasePageRow): ComicPage {
   const width = Number(row.width) || undefined;
   const height = Number(row.height) || undefined;
@@ -90,8 +191,12 @@ function mapPageRow(row: SupabasePageRow): ComicPage {
  * NEVER falls back to local empty state — throws immediately on any API error so old pages cannot be overwritten.
  */
 export async function getMaxPageOrderFromSupabase(chapterId: string): Promise<number> {
-  if (!chapterId || !chapterId.trim()) {
-    throw new Error('Thiếu mã tập truyện (chapterId) để kiểm tra trang hiện có.');
+  if (!isValidUuid(chapterId)) {
+    const err = new Error(
+      `Mã tập truyện (chapterId="${chapterId}") chưa được đồng bộ trên Supabase. Hãy tạo hoặc chọn lại tập truyện từ Supabase trước khi đẩy trang.`
+    );
+    console.error('[Supabase Validation Error] getMaxPageOrderFromSupabase:', { chapterId });
+    throw err;
   }
 
   const supabase = getSupabaseClient();
@@ -103,9 +208,7 @@ export async function getMaxPageOrderFromSupabase(chapterId: string): Promise<nu
     .limit(1);
 
   if (error) {
-    throw new Error(
-      `Không thể kiểm tra số trang hiện có trên Supabase (${error.message}). Đã dừng lưu để bảo vệ các trang cũ.`
-    );
+    throw formatSupabaseError('Kiểm tra số trang hiện có (đã dừng lưu để bảo vệ các trang cũ)', error);
   }
 
   if (!data || data.length === 0) {
@@ -114,17 +217,20 @@ export async function getMaxPageOrderFromSupabase(chapterId: string): Promise<nu
 
   const maxOrder = Number(data[0]?.page_order);
   if (!Number.isFinite(maxOrder) || maxOrder < 0) {
-    throw new Error('Dữ liệu thứ tự trang trả về từ Supabase không hợp lệ. Đã dừng lưu để đảm bảo an toàn.');
+    const err = new Error(
+      'Dữ liệu thứ tự trang trả về từ Supabase không hợp lệ. Đã dừng lưu để đảm bảo an toàn.'
+    );
+    console.error('[Supabase Data Error] Invalid maxOrder:', { chapterId, data });
+    throw err;
   }
   return maxOrder;
 }
 
 /**
- * Fetches all stories, chapters, and page counts from Supabase in one unified catalog call.
+ * Fetches all stories, chapters, and page counts directly from Supabase (never uses localStorage cache).
+ * Paginates page references so large catalogs (>1,000 total pages) never truncate.
  */
 export async function fetchArchiveFromSupabase(includeHidden = true): Promise<ComicSeries[]> {
-  if (!isSupabaseConfigured()) return [];
-
   const supabase = getSupabaseClient();
 
   let storiesQuery = supabase
@@ -138,7 +244,7 @@ export async function fetchArchiveFromSupabase(includeHidden = true): Promise<Co
 
   const { data: storiesData, error: storiesError } = await storiesQuery;
   if (storiesError) {
-    throw new Error(`Không thể tải danh sách truyện từ Supabase: ${storiesError.message}`);
+    throw formatSupabaseError('Tải danh sách bộ truyện (bảng stories)', storiesError);
   }
 
   const stories = (storiesData || []) as SupabaseStoryRow[];
@@ -152,35 +258,46 @@ export async function fetchArchiveFromSupabase(includeHidden = true): Promise<Co
     .order('chapter_number', { ascending: true });
 
   if (chaptersError) {
-    throw new Error(`Không thể tải danh sách tập từ Supabase: ${chaptersError.message}`);
+    throw formatSupabaseError('Tải danh sách tập truyện (bảng chapters)', chaptersError);
   }
 
   const chapters = (chaptersData || []) as SupabaseChapterRow[];
   const chapterIds = chapters.map((ch) => ch.id);
 
-  // Fetch page counts & first thumbnail per chapter lightly (ordered by page_order)
+  // Paginate lightweight page refs in chunks of 1,000 to avoid PostgREST default row limit
   const pageCountByChapter = new Map<string, number>();
   const firstImageByChapter = new Map<string, string>();
   if (chapterIds.length > 0) {
-    const { data: pageRefs, error: pagesError } = await supabase
-      .from('pages')
-      .select('chapter_id, page_order, image_url')
-      .in('chapter_id', chapterIds)
-      .order('page_order', { ascending: true });
+    const pageSize = 1000;
+    let from = 0;
+    while (true) {
+      const { data: pageRefs, error: pagesError } = await supabase
+        .from('pages')
+        .select('chapter_id, page_order, image_url')
+        .in('chapter_id', chapterIds)
+        .order('chapter_id', { ascending: true })
+        .order('page_order', { ascending: true })
+        .range(from, from + pageSize - 1);
 
-    if (pagesError) {
-      throw new Error(`Không thể kiểm tra danh sách trang từ Supabase: ${pagesError.message}`);
-    }
-
-    for (const row of (pageRefs || []) as Array<{
-      chapter_id: string;
-      page_order: number;
-      image_url: string;
-    }>) {
-      pageCountByChapter.set(row.chapter_id, (pageCountByChapter.get(row.chapter_id) || 0) + 1);
-      if (!firstImageByChapter.has(row.chapter_id) && row.image_url) {
-        firstImageByChapter.set(row.chapter_id, row.image_url);
+      if (pagesError) {
+        throw formatSupabaseError('Tải thông tin số trang (bảng pages)', pagesError);
       }
+
+      const rows = (pageRefs || []) as Array<{
+        chapter_id: string;
+        page_order: number;
+        image_url: string;
+      }>;
+
+      for (const row of rows) {
+        pageCountByChapter.set(row.chapter_id, (pageCountByChapter.get(row.chapter_id) || 0) + 1);
+        if (!firstImageByChapter.has(row.chapter_id) && row.image_url) {
+          firstImageByChapter.set(row.chapter_id, row.image_url);
+        }
+      }
+
+      if (rows.length < pageSize) break;
+      from += pageSize;
     }
   }
 
@@ -224,27 +341,43 @@ export async function fetchArchiveFromSupabase(includeHidden = true): Promise<Co
 }
 
 /**
- * Fetches ordered pages of a chapter directly from Supabase.
+ * Fetches ordered pages of a chapter directly from Supabase (always fresh, paginated for very long chapters).
  */
 export async function fetchChapterPagesFromSupabase(chapterId: string): Promise<ComicPage[]> {
-  if (!isSupabaseConfigured() || !chapterId) return [];
-
-  const supabase = getSupabaseClient();
-  const { data, error } = await supabase
-    .from('pages')
-    .select('*')
-    .eq('chapter_id', chapterId)
-    .order('page_order', { ascending: true });
-
-  if (error) {
-    throw new Error(`Không thể tải các trang của tập từ Supabase: ${error.message}`);
+  if (!isValidUuid(chapterId)) {
+    const err = new Error(`Mã tập truyện không hợp lệ (chapterId="${chapterId}").`);
+    console.error('[Supabase Validation Error] fetchChapterPagesFromSupabase:', { chapterId });
+    throw err;
   }
 
-  return ((data || []) as SupabasePageRow[]).map(mapPageRow);
+  const supabase = getSupabaseClient();
+  const pageSize = 1000;
+  const allRows: SupabasePageRow[] = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('pages')
+      .select('*')
+      .eq('chapter_id', chapterId)
+      .order('page_order', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      throw formatSupabaseError('Tải danh sách trang của tập truyện (bảng pages)', error);
+    }
+
+    const batch = (data || []) as SupabasePageRow[];
+    allRows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return allRows.map(mapPageRow);
 }
 
 /**
- * Creates a new story in Supabase `stories` table, uploading cover as lossless PNG to Cloudinary if needed.
+ * Creates a new story in Supabase `stories` table, uploading cover as lossless PNG to Cloudinary if local.
  */
 export async function createStoryInSupabase(
   comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
@@ -254,13 +387,19 @@ export async function createStoryInSupabase(
   const uniqueSlug = `${baseSlug}-${Date.now().toString(36).slice(-5)}`;
 
   let coverUrl = comic.coverUrl || '';
-  if (coverUrl && !coverUrl.startsWith('http') && !coverUrl.startsWith('/assets/') && isCloudinaryConfigured()) {
-    const uploaded = await uploadAssetToCloudinary({
-      source: coverUrl,
-      storySlug: uniqueSlug,
-      assetKind: 'cover',
-    });
-    coverUrl = uploaded.secureUrl;
+  if (isLocalMediaSource(coverUrl)) {
+    requireCloudinaryForLocalUpload('tải ảnh bìa truyện lên Cloudinary');
+    try {
+      const uploaded = await uploadAssetToCloudinary({
+        source: coverUrl,
+        storySlug: uniqueSlug,
+        assetKind: 'cover',
+      });
+      coverUrl = uploaded.secureUrl;
+    } catch (uploadErr) {
+      console.error('[Cloudinary Upload Error] Cover upload failed:', uploadErr);
+      throw uploadErr instanceof Error ? uploadErr : new Error(String(uploadErr));
+    }
   }
 
   const { data, error } = await supabase
@@ -282,7 +421,7 @@ export async function createStoryInSupabase(
     .single();
 
   if (error || !data) {
-    throw new Error(`Không thể tạo bộ truyện trên Supabase: ${error?.message || 'Lỗi không xác định'}`);
+    throw formatSupabaseError('Tạo bộ truyện mới (bảng stories)', error || 'Không nhận được dữ liệu trả về');
   }
 
   const row = data as SupabaseStoryRow;
@@ -306,21 +445,28 @@ export async function createStoryInSupabase(
 export async function updateStoryInSupabase(
   storyId: string,
   updates: Partial<ComicSeries>
-): Promise<void> {
+): Promise<Partial<ComicSeries>> {
+  if (!isValidUuid(storyId)) {
+    const err = new Error(`Mã bộ truyện không hợp lệ (storyId="${storyId}"). Hãy tải lại trang để đồng bộ từ Supabase.`);
+    console.error('[Supabase Validation Error] updateStoryInSupabase:', { storyId });
+    throw err;
+  }
+
   const supabase = getSupabaseClient();
   let nextCoverUrl = updates.coverUrl;
-  if (
-    nextCoverUrl &&
-    !nextCoverUrl.startsWith('http') &&
-    !nextCoverUrl.startsWith('/assets/') &&
-    isCloudinaryConfigured()
-  ) {
-    const uploaded = await uploadAssetToCloudinary({
-      source: nextCoverUrl,
-      storySlug: slugifySegment(updates.title || storyId, 'bo-truyen'),
-      assetKind: 'cover',
-    });
-    nextCoverUrl = uploaded.secureUrl;
+  if (isLocalMediaSource(nextCoverUrl)) {
+    requireCloudinaryForLocalUpload('cập nhật ảnh bìa truyện lên Cloudinary');
+    try {
+      const uploaded = await uploadAssetToCloudinary({
+        source: nextCoverUrl!,
+        storySlug: slugifySegment(updates.title || storyId, 'bo-truyen'),
+        assetKind: 'cover',
+      });
+      nextCoverUrl = uploaded.secureUrl;
+    } catch (uploadErr) {
+      console.error('[Cloudinary Upload Error] Cover update failed:', uploadErr);
+      throw uploadErr instanceof Error ? uploadErr : new Error(String(uploadErr));
+    }
   }
 
   const payload: Record<string, unknown> = {};
@@ -335,19 +481,46 @@ export async function updateStoryInSupabase(
   if (typeof updates.isHidden === 'boolean') payload.is_hidden = updates.isHidden;
   if (typeof updates.views === 'number') payload.views = Math.max(0, Math.floor(updates.views));
 
-  if (Object.keys(payload).length === 0) return;
+  if (Object.keys(payload).length === 0) return updates;
 
   const { error } = await supabase.from('stories').update(payload).eq('id', storyId);
   if (error) {
-    throw new Error(`Không thể cập nhật bộ truyện trên Supabase: ${error.message}`);
+    throw formatSupabaseError('Cập nhật bộ truyện (bảng stories)', error);
   }
+
+  return {
+    ...updates,
+    ...(typeof nextCoverUrl === 'string' ? { coverUrl: nextCoverUrl } : {}),
+  };
 }
 
 export async function deleteStoryInSupabase(storyId: string): Promise<void> {
+  if (!isValidUuid(storyId)) {
+    const err = new Error(`Mã bộ truyện không hợp lệ (storyId="${storyId}").`);
+    console.error('[Supabase Validation Error] deleteStoryInSupabase:', { storyId });
+    throw err;
+  }
+
   const supabase = getSupabaseClient();
   const { error } = await supabase.from('stories').delete().eq('id', storyId);
   if (error) {
-    throw new Error(`Không thể xóa bộ truyện trên Supabase: ${error.message}`);
+    throw formatSupabaseError('Xóa bộ truyện (bảng stories)', error);
+  }
+}
+
+export async function incrementStoryViewsInSupabase(storyId: string, nextViews: number): Promise<void> {
+  if (!isValidUuid(storyId)) return;
+  try {
+    const supabase = getSupabaseClient();
+    const { error } = await supabase
+      .from('stories')
+      .update({ views: Math.max(0, Math.floor(nextViews)) })
+      .eq('id', storyId);
+    if (error) {
+      console.error('[Supabase Warning] Không thể cập nhật lượt xem:', error);
+    }
+  } catch (err) {
+    console.error('[Supabase Warning] Lỗi cập nhật lượt xem:', err);
   }
 }
 
@@ -360,17 +533,40 @@ export async function createChapterInSupabase(params: {
   title?: string;
   thumbnailUrl?: string;
 }): Promise<ComicChapter> {
+  if (!isValidUuid(params.storyId)) {
+    const err = new Error(
+      `Mã bộ truyện (storyId="${params.storyId}") chưa tồn tại trên Supabase. Hãy tạo hoặc chọn lại bộ truyện trước.`
+    );
+    console.error('[Supabase Validation Error] createChapterInSupabase:', params);
+    throw err;
+  }
+
   const supabase = getSupabaseClient();
   const safeNum = Math.max(1, Math.floor(params.chapterNumber || 1));
   const title = (params.title || '').trim() || `Tập ${safeNum}`;
   const slug = `tap-${safeNum}`;
 
-  const { data: existing } = await supabase
+  let thumbnailUrl = params.thumbnailUrl || '';
+  if (isLocalMediaSource(thumbnailUrl)) {
+    requireCloudinaryForLocalUpload('tải ảnh đại diện tập lên Cloudinary');
+    const uploaded = await uploadAssetToCloudinary({
+      source: thumbnailUrl,
+      storySlug: slugifySegment(params.storyId, 'bo-truyen'),
+      assetKind: 'thumbnail',
+    });
+    thumbnailUrl = uploaded.secureUrl;
+  }
+
+  const { data: existing, error: existingErr } = await supabase
     .from('chapters')
     .select('*')
     .eq('story_id', params.storyId)
     .eq('chapter_number', safeNum)
     .maybeSingle();
+
+  if (existingErr) {
+    throw formatSupabaseError('Kiểm tra tập truyện hiện có (bảng chapters)', existingErr);
+  }
 
   if (existing) {
     const row = existing as SupabaseChapterRow;
@@ -394,13 +590,13 @@ export async function createChapterInSupabase(params: {
       chapter_number: safeNum,
       title,
       slug,
-      thumbnail_url: params.thumbnailUrl || '',
+      thumbnail_url: thumbnailUrl,
     })
     .select('*')
     .single();
 
   if (error || !data) {
-    throw new Error(`Không thể tạo tập truyện trên Supabase: ${error?.message || 'Lỗi không xác định'}`);
+    throw formatSupabaseError('Tạo tập truyện mới (bảng chapters)', error || 'Không nhận được dữ liệu trả về');
   }
 
   const row = data as SupabaseChapterRow;
@@ -417,10 +613,16 @@ export async function createChapterInSupabase(params: {
 }
 
 export async function deleteChapterInSupabase(chapterId: string): Promise<void> {
+  if (!isValidUuid(chapterId)) {
+    const err = new Error(`Mã tập truyện không hợp lệ (chapterId="${chapterId}").`);
+    console.error('[Supabase Validation Error] deleteChapterInSupabase:', { chapterId });
+    throw err;
+  }
+
   const supabase = getSupabaseClient();
   const { error } = await supabase.from('chapters').delete().eq('id', chapterId);
   if (error) {
-    throw new Error(`Không thể xóa tập truyện trên Supabase: ${error.message}`);
+    throw formatSupabaseError('Xóa tập truyện (bảng chapters)', error);
   }
 }
 
@@ -446,8 +648,12 @@ export async function appendPagesToChapterInSupabase(params: {
     throw new Error('Không có trang ảnh nào để đẩy sang Tủ Sách.');
   }
 
+  // Validate Supabase & Cloudinary config BEFORE touching anything
+  const supabase = getSupabaseClient();
+  requireCloudinaryForLocalUpload('tải ảnh trang truyện lên Cloudinary');
+
   // Step 1 & 2: Always query server MAX(page_order) first; abort on error
-  params.onProgress?.('Đang kiểm tra trang hiện có...');
+  params.onProgress?.('Đang kiểm tra trang hiện có trên Supabase...');
   const maxOrder = await getMaxPageOrderFromSupabase(params.chapterId);
   const firstPageOrder = (maxOrder || 0) + 1;
 
@@ -457,7 +663,6 @@ export async function appendPagesToChapterInSupabase(params: {
     `tap-${params.chapterNumber}`
   );
 
-  const supabase = getSupabaseClient();
   const rowsToInsert: Array<{
     chapter_id: string;
     page_order: number;
@@ -478,12 +683,20 @@ export async function appendPagesToChapterInSupabase(params: {
         : `Đang xuất PNG nguyên gốc & tải Trang ${pageOrder} (${i + 1}/${params.pages.length})...`
     );
 
-    const uploaded = await uploadComicPageToCloudinary({
-      source: item.source,
-      storySlug,
-      chapterSlug,
-      pageNumber: pageOrder,
-    });
+    let uploaded;
+    try {
+      uploaded = await uploadComicPageToCloudinary({
+        source: item.source,
+        storySlug,
+        chapterSlug,
+        pageNumber: pageOrder,
+      });
+    } catch (uploadErr) {
+      console.error(`[Cloudinary Upload Error] Trang ${pageOrder} thất bại:`, uploadErr);
+      throw new Error(
+        `Tải Trang ${pageOrder} lên Cloudinary thất bại: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`
+      );
+    }
 
     const width = uploaded.width || item.width || 0;
     const height = uploaded.height || item.height || 0;
@@ -502,7 +715,7 @@ export async function appendPagesToChapterInSupabase(params: {
   }
 
   // Step 5: INSERT new rows ONLY — never DELETE or overwrite existing pages
-  params.onProgress?.('Đang lưu vào cơ sở dữ liệu Supabase...');
+  params.onProgress?.('Đang ghi danh sách trang vào bảng pages trên Supabase...');
   const { data, error } = await supabase
     .from('pages')
     .insert(rowsToInsert)
@@ -510,7 +723,7 @@ export async function appendPagesToChapterInSupabase(params: {
     .order('page_order', { ascending: true });
 
   if (error) {
-    throw new Error(`Không thể lưu trang mới vào Supabase: ${error.message}`);
+    throw formatSupabaseError('Lưu trang mới vào bảng pages', error);
   }
 
   const insertedPages = ((data || []) as SupabasePageRow[]).map(mapPageRow);
@@ -518,11 +731,14 @@ export async function appendPagesToChapterInSupabase(params: {
 
   // Set chapter thumbnail automatically if this is the very first page of the chapter
   if (firstPageOrder === 1 && insertedPages[0]?.src) {
-    await supabase
+    const { error: thumbErr } = await supabase
       .from('chapters')
       .update({ thumbnail_url: insertedPages[0].src })
       .eq('id', params.chapterId)
-      .eq('thumbnail_url', '');
+      .or('thumbnail_url.is.null,thumbnail_url.eq.');
+    if (thumbErr) {
+      console.error('[Supabase Warning] Không thể cập nhật ảnh đại diện tập:', thumbErr);
+    }
   }
 
   return {
@@ -534,64 +750,61 @@ export async function appendPagesToChapterInSupabase(params: {
 }
 
 /**
- * Full chapter save from AdminChaptersTab (after Admin explicitly loaded & arranged all pages).
- * Uploads any newly added local images to Cloudinary WebP, then synchronizes `chapters` and `pages`.
+ * Full chapter save (used by PublishToArchiveModal & AdminChaptersTab).
+ * Uploads any local images to Cloudinary as lossless PNG at 100% original resolution FIRST,
+ * then writes `chapters` and `pages` directly to Supabase and returns the persisted chapter.
  */
 export async function saveFullChapterInSupabase(params: {
   storyId: string;
   storyTitle: string;
   chapter: ComicChapter;
+  onProgress?: (statusText: string) => void;
 }): Promise<ComicChapter> {
+  if (!isValidUuid(params.storyId)) {
+    const err = new Error(
+      `Mã bộ truyện (storyId="${params.storyId}") chưa được lưu trên Supabase. Hãy tải lại trang hoặc tạo bộ truyện mới trực tiếp trên Supabase.`
+    );
+    console.error('[Supabase Validation Error] saveFullChapterInSupabase:', {
+      storyId: params.storyId,
+      chapterNumber: params.chapter.chapterNumber,
+    });
+    throw err;
+  }
+
   const supabase = getSupabaseClient();
   const storySlug = slugifySegment(params.storyTitle, 'bo-truyen');
   const chapterNum = Math.max(1, Math.floor(params.chapter.chapterNumber || 1));
   const chapterSlug = `tap-${chapterNum}`;
 
-  // Ensure chapter record exists in Supabase
-  let chapterId = params.chapter.id;
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(chapterId);
+  const needsLocalUpload =
+    isLocalMediaSource(params.chapter.thumbnailUrl) ||
+    params.chapter.pages.some((pg) => isLocalMediaSource(pg.src));
 
-  let thumbnailUrl = params.chapter.thumbnailUrl || '';
-  if (
-    thumbnailUrl &&
-    !thumbnailUrl.startsWith('http') &&
-    !thumbnailUrl.startsWith('/assets/') &&
-    isCloudinaryConfigured()
-  ) {
-    const uploadedThumb = await uploadAssetToCloudinary({
-      source: thumbnailUrl,
-      storySlug,
-      assetKind: 'thumbnail',
-    });
-    thumbnailUrl = uploadedThumb.secureUrl;
+  if (needsLocalUpload) {
+    requireCloudinaryForLocalUpload('tải ảnh trang truyện lên Cloudinary');
   }
 
-  if (!isUuid) {
-    const ensured = await createChapterInSupabase({
-      storyId: params.storyId,
-      chapterNumber: chapterNum,
-      title: params.chapter.title,
-      thumbnailUrl,
-    });
-    chapterId = ensured.id;
-  } else {
-    const { error: chUpdateErr } = await supabase
-      .from('chapters')
-      .update({
-        chapter_number: chapterNum,
-        title: params.chapter.title.trim() || `Tập ${chapterNum}`,
-        slug: chapterSlug,
-        thumbnail_url: thumbnailUrl,
-      })
-      .eq('id', chapterId);
-    if (chUpdateErr) {
-      throw new Error(`Không thể cập nhật thông tin tập trên Supabase: ${chUpdateErr.message}`);
+  // Step 1: Upload thumbnail if local
+  let thumbnailUrl = params.chapter.thumbnailUrl || '';
+  if (isLocalMediaSource(thumbnailUrl)) {
+    params.onProgress?.('Đang tải ảnh đại diện tập (PNG nguyên gốc) lên Cloudinary...');
+    try {
+      const uploadedThumb = await uploadAssetToCloudinary({
+        source: thumbnailUrl,
+        storySlug,
+        assetKind: 'thumbnail',
+      });
+      thumbnailUrl = uploadedThumb.secureUrl;
+    } catch (uploadErr) {
+      console.error('[Cloudinary Upload Error] Thumbnail upload failed:', uploadErr);
+      throw new Error(
+        `Tải ảnh đại diện tập lên Cloudinary thất bại: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`
+      );
     }
   }
 
-  // Upload any local (non-https) pages to Cloudinary as lossless PNG at original resolution
-  const finalPages: Array<{
-    chapter_id: string;
+  // Step 2: Upload ALL local (non-https) pages to Cloudinary FIRST (before touching Supabase pages rows!)
+  const uploadedPagesMeta: Array<{
     page_order: number;
     image_url: string;
     orientation: PageOrientation;
@@ -607,20 +820,29 @@ export async function saveFullChapterInSupabase(params: {
     let width = pg.width || 0;
     let height = pg.height || 0;
 
-    if (imageUrl && !imageUrl.startsWith('http') && !imageUrl.startsWith('/assets/')) {
-      const uploaded = await uploadComicPageToCloudinary({
-        source: imageUrl,
-        storySlug,
-        chapterSlug,
-        pageNumber: pageOrder,
-      });
-      imageUrl = uploaded.secureUrl;
-      width = uploaded.width || width;
-      height = uploaded.height || height;
+    if (isLocalMediaSource(imageUrl)) {
+      params.onProgress?.(
+        `Đang tải PNG nguyên gốc Trang ${pageOrder}/${params.chapter.pages.length} lên Cloudinary...`
+      );
+      try {
+        const uploaded = await uploadComicPageToCloudinary({
+          source: imageUrl,
+          storySlug,
+          chapterSlug,
+          pageNumber: pageOrder,
+        });
+        imageUrl = uploaded.secureUrl;
+        width = uploaded.width || width;
+        height = uploaded.height || height;
+      } catch (uploadErr) {
+        console.error(`[Cloudinary Upload Error] Trang ${pageOrder} thất bại:`, uploadErr);
+        throw new Error(
+          `Tải Trang ${pageOrder}/${params.chapter.pages.length} lên Cloudinary thất bại: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}`
+        );
+      }
     }
 
-    finalPages.push({
-      chapter_id: chapterId,
+    uploadedPagesMeta.push({
       page_order: pageOrder,
       image_url: imageUrl,
       orientation: pg.orientation || (width && height ? detectOrientation(width, height) : 'vertical'),
@@ -630,28 +852,65 @@ export async function saveFullChapterInSupabase(params: {
     });
   }
 
-  // Replace ordered page rows for this chapter (used only by explicit Admin Chapter Editor save)
+  // Step 3: Ensure chapter record exists in Supabase `chapters` table
+  params.onProgress?.('Đang lưu thông tin tập vào bảng chapters trên Supabase...');
+  let chapterId = params.chapter.id;
+
+  if (!isValidUuid(chapterId)) {
+    const ensured = await createChapterInSupabase({
+      storyId: params.storyId,
+      chapterNumber: chapterNum,
+      title: params.chapter.title,
+      thumbnailUrl: thumbnailUrl || uploadedPagesMeta[0]?.image_url || '',
+    });
+    chapterId = ensured.id;
+  }
+
+  const resolvedThumb = thumbnailUrl || uploadedPagesMeta[0]?.image_url || '';
+  const { error: chUpdateErr } = await supabase
+    .from('chapters')
+    .update({
+      chapter_number: chapterNum,
+      title: params.chapter.title.trim() || `Tập ${chapterNum}`,
+      slug: chapterSlug,
+      thumbnail_url: resolvedThumb,
+    })
+    .eq('id', chapterId);
+
+  if (chUpdateErr) {
+    throw formatSupabaseError('Cập nhật thông tin tập (bảng chapters)', chUpdateErr);
+  }
+
+  // Step 4: Replace ordered page rows for this chapter cleanly in Supabase `pages` table
+  params.onProgress?.(`Đang ghi ${uploadedPagesMeta.length} trang vào bảng pages trên Supabase...`);
   const { error: delErr } = await supabase.from('pages').delete().eq('chapter_id', chapterId);
   if (delErr) {
-    throw new Error(`Không thể cập nhật thứ tự trang trên Supabase: ${delErr.message}`);
+    throw formatSupabaseError('Cập nhật danh sách trang cũ (bảng pages)', delErr);
   }
 
   let savedPages: ComicPage[] = [];
-  if (finalPages.length > 0) {
-    const { data: insertedData, error: insErr } = await supabase
-      .from('pages')
-      .insert(finalPages)
-      .select('*')
-      .order('page_order', { ascending: true });
-    if (insErr) {
-      throw new Error(`Không thể lưu danh sách trang mới lên Supabase: ${insErr.message}`);
-    }
-    savedPages = ((insertedData || []) as SupabasePageRow[]).map(mapPageRow);
-  }
+  if (uploadedPagesMeta.length > 0) {
+    const finalPages = uploadedPagesMeta.map((item) => ({
+      chapter_id: chapterId,
+      ...item,
+    }));
 
-  const resolvedThumb = thumbnailUrl || savedPages[0]?.src || '';
-  if (resolvedThumb && resolvedThumb !== thumbnailUrl) {
-    await supabase.from('chapters').update({ thumbnail_url: resolvedThumb }).eq('id', chapterId);
+    // Insert in batches of 100 to stay well within payload limits for very long chapters
+    const batchSize = 100;
+    for (let start = 0; start < finalPages.length; start += batchSize) {
+      const slice = finalPages.slice(start, start + batchSize);
+      const { data: insertedData, error: insErr } = await supabase
+        .from('pages')
+        .insert(slice)
+        .select('*')
+        .order('page_order', { ascending: true });
+
+      if (insErr) {
+        throw formatSupabaseError('Ghi danh sách trang mới vào bảng pages', insErr);
+      }
+
+      savedPages.push(...((insertedData || []) as SupabasePageRow[]).map(mapPageRow));
+    }
   }
 
   return {
@@ -659,6 +918,7 @@ export async function saveFullChapterInSupabase(params: {
     id: chapterId,
     comicId: params.storyId,
     chapterNumber: chapterNum,
+    title: params.chapter.title.trim() || `Tập ${chapterNum}`,
     thumbnailUrl: resolvedThumb || undefined,
     pages: savedPages,
     pageCount: savedPages.length,

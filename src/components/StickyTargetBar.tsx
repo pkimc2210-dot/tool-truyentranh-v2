@@ -21,8 +21,9 @@ import {
   createChapterInSupabase,
   createStoryInSupabase,
   getMaxPageOrderFromSupabase,
+  isValidUuid,
 } from '../services/supabaseArchive';
-import { isSupabaseConfigured } from '../services/supabaseClient';
+import { getMissingSupabaseEnvVars, isSupabaseConfigured } from '../services/supabaseClient';
 import type { ComicChapter, ComicSeries } from '../types/archive';
 
 interface StickyTargetBarProps {
@@ -121,20 +122,35 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
     let cancelled = false;
 
     const loadHint = async () => {
-      if (isSupabaseConfigured()) {
-        try {
-          const maxOrder = await getMaxPageOrderFromSupabase(stickyTarget.activeChapterId);
-          if (!cancelled) onSyncNextPageHint(maxOrder + 1);
-          return;
-        } catch {
-          // Leave hint fallback below; strict check runs again right before pushing
-        }
+      if (!isSupabaseConfigured()) {
+        if (!cancelled) onSyncNextPageHint(null);
+        return;
       }
-      const story = comics.find((c) => c.id === stickyTarget.activeStoryId);
-      const chapter = story?.chapters.find((ch) => ch.id === stickyTarget.activeChapterId);
-      if (!cancelled) {
-        const count = chapter ? chapter.pages.length || chapter.pageCount || 0 : 0;
-        onSyncNextPageHint(count + 1);
+      if (!isValidUuid(stickyTarget.activeChapterId)) {
+        if (!cancelled) {
+          onSyncNextPageHint(null);
+          setLocalError(
+            'Vị trí đích cũ chưa đồng bộ trên Supabase. Hãy bấm "Đổi vị trí đích" để chọn lại Bộ truyện và Tập trên Supabase.'
+          );
+        }
+        return;
+      }
+      try {
+        const maxOrder = await getMaxPageOrderFromSupabase(stickyTarget.activeChapterId);
+        if (!cancelled) {
+          setLocalError(null);
+          onSyncNextPageHint(maxOrder + 1);
+        }
+      } catch (err) {
+        console.error('[StickyTargetBar] Không kiểm tra được số trang hiện có trên Supabase:', err);
+        if (!cancelled) {
+          onSyncNextPageHint(null);
+          setLocalError(
+            err instanceof Error
+              ? err.message
+              : 'Không thể kết nối Supabase để kiểm tra trang hiện có.'
+          );
+        }
       }
     };
 
@@ -164,36 +180,23 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
     setSavingTarget(true);
     setLocalError(null);
     try {
-      let created: ComicSeries;
-      if (isSupabaseConfigured()) {
-        created = await createStoryInSupabase({
-          title: cleanTitle,
-          author: 'Ngàn Năm Sông Nile',
-          coverUrl: '',
-          description: 'Tác phẩm được dàn chữ và xuất bản từ Xưởng Dàn Chữ.',
-          genres: ['Cổ đại'],
-          status: 'ongoing',
-          isPrivateVip: true,
-          isHot: false,
-          isHidden: false,
-        });
-      } else {
-        created = {
-          id: `story_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          title: cleanTitle,
-          author: 'Ngàn Năm Sông Nile',
-          coverUrl: '',
-          description: 'Tác phẩm được dàn chữ và xuất bản từ Xưởng Dàn Chữ.',
-          genres: ['Cổ đại'],
-          status: 'ongoing',
-          isPrivateVip: true,
-          isHot: false,
-          isHidden: false,
-          views: 0,
-          updatedAt: new Date().toISOString(),
-          chapters: [],
-        };
+      if (!isSupabaseConfigured()) {
+        const missing = getMissingSupabaseEnvVars();
+        throw new Error(
+          `Chưa cấu hình biến môi trường Supabase (${missing.join(', ')}). Không thể tạo bộ truyện mới để đồng bộ giữa các thiết bị.`
+        );
       }
+      const created = await createStoryInSupabase({
+        title: cleanTitle,
+        author: 'Ngàn Năm Sông Nile',
+        coverUrl: '',
+        description: 'Tác phẩm được dàn chữ và xuất bản từ Xưởng Dàn Chữ.',
+        genres: ['Cổ đại'],
+        status: 'ongoing',
+        isPrivateVip: true,
+        isHot: false,
+        isHidden: false,
+      });
       onStoryCreated(created);
       setDraftStoryId(created.id);
       setDraftChapterMode('new');
@@ -201,9 +204,14 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
       setNewChapterTitle('Tập 1');
       setCreatingStoryMode(false);
       setNewStoryTitle('');
-      onNotify(`Đã tạo bộ truyện "${created.title}". Hãy chọn Tập đích rồi bấm Cố định.`);
+      onNotify(
+        `Đã tạo bộ truyện "${created.title}" trên Supabase. Hãy chọn Tập đích rồi bấm Cố định.`
+      );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Không thể tạo bộ truyện mới.');
+      console.error('[StickyTargetBar] Lỗi tạo bộ truyện trên Supabase:', err);
+      setLocalError(
+        err instanceof Error ? err.message : 'Không thể tạo bộ truyện mới trên Supabase.'
+      );
     } finally {
       setSavingTarget(false);
     }
@@ -217,28 +225,22 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
     setSavingTarget(true);
     setLocalError(null);
     try {
+      if (!isSupabaseConfigured()) {
+        const missing = getMissingSupabaseEnvVars();
+        throw new Error(
+          `Chưa cấu hình biến môi trường Supabase (${missing.join(', ')}). Không thể cố định đích xuất ảnh.`
+        );
+      }
       let targetChapter: ComicChapter | null = null;
 
       if (draftChapterMode === 'new') {
         const safeNum = Math.max(1, Math.floor(Number(newChapterNum) || 1));
         const safeTitle = newChapterTitle.trim() || `Tập ${safeNum}`;
-        if (isSupabaseConfigured()) {
-          targetChapter = await createChapterInSupabase({
-            storyId: selectedDraftStory.id,
-            chapterNumber: safeNum,
-            title: safeTitle,
-          });
-        } else {
-          targetChapter = {
-            id: `${selectedDraftStory.id}-chap-${safeNum}-${Date.now()}`,
-            comicId: selectedDraftStory.id,
-            chapterNumber: safeNum,
-            title: safeTitle,
-            updatedAt: new Date().toISOString(),
-            pages: [],
-            pageCount: 0,
-          };
-        }
+        targetChapter = await createChapterInSupabase({
+          storyId: selectedDraftStory.id,
+          chapterNumber: safeNum,
+          title: safeTitle,
+        });
         onChapterCreated(selectedDraftStory.id, targetChapter);
       } else {
         targetChapter =
@@ -266,10 +268,13 @@ export const StickyTargetBar: React.FC<StickyTargetBarProps> = ({
       onChangeStickyTarget(nextTarget);
       setIsEditingTarget(false);
       onNotify(
-        `Đã cố định đích xuất ảnh: ${nextTarget.activeStoryTitle} — ${nextTarget.activeChapterTitle}`
+        `Đã cố định đích xuất ảnh trên Supabase: ${nextTarget.activeStoryTitle} — ${nextTarget.activeChapterTitle}`
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Không thể lưu vị trí đích.');
+      console.error('[StickyTargetBar] Lỗi cố định đích trên Supabase:', err);
+      setLocalError(
+        err instanceof Error ? err.message : 'Không thể lưu vị trí đích lên Supabase.'
+      );
     } finally {
       setSavingTarget(false);
     }

@@ -53,7 +53,11 @@ export interface DefaultFontPreference extends TextStyleState {
 
 export type AutoSaveStatus = 'idle' | 'saving' | 'saved';
 
+export type SpeechBubbleVariant = 'oval' | 'shout' | 'thought' | 'narration';
+
 export interface SerializedTextbox {
+  /** Discriminator: omitted or 'textbox' = dialogue text layer; 'bubble' = interactive vector speech bubble */
+  objectKind?: 'textbox' | 'bubble';
   text: string;
   /** Legacy / fallback absolute pixel coordinates in original color-image space */
   left: number;
@@ -83,6 +87,16 @@ export interface SerializedTextbox {
   strokeEnabledFlag: boolean;
   savedStrokeColor: string;
   savedStrokeWidth: number;
+  /** Optional Speech Bubble metadata (used when objectKind === 'bubble', or bubbleId to pair text with its bubble) */
+  bubbleId?: string;
+  bubbleVariant?: SpeechBubbleVariant;
+  bubbleFill?: string;
+  bubbleStroke?: string;
+  bubbleStrokeWidth?: number;
+  tailEnabled?: boolean;
+  /** Tail tip position normalized relative to half-width / half-height (e.g. 0.4, 1.55) */
+  tailTipXRatio?: number;
+  tailTipYRatio?: number;
 }
 
 export interface BackgroundTransform {

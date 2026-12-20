@@ -1,11 +1,13 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
   Edit3,
   Eye,
   EyeOff,
   ImagePlus,
+  Loader2,
   Plus,
   Trash2,
   X,
@@ -18,9 +20,11 @@ interface AdminComicsTabProps {
   comics: ComicSeries[];
   initialEditComicId?: string;
   initialOpenCreate?: boolean;
-  onAddComic: (comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>) => ComicSeries;
-  onUpdateComic: (comicId: string, updates: Partial<ComicSeries>) => void;
-  onDeleteComic: (comicId: string) => void;
+  onAddComic: (
+    comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
+  ) => Promise<ComicSeries>;
+  onUpdateComic: (comicId: string, updates: Partial<ComicSeries>) => Promise<void>;
+  onDeleteComic: (comicId: string) => Promise<void>;
   onJumpToChapters: (comicId: string) => void;
   onNotify: (message: string) => void;
 }
@@ -67,6 +71,8 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
   const [showForm, setShowForm] = useState<boolean>(Boolean(initialComic) || initialOpenCreate);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [uploadingCover, setUploadingCover] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const [form, setForm] = useState<ComicFormState>(() =>
     initialComic
@@ -122,10 +128,10 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.title.trim()) {
-      onNotify('Vui lòng nhập tên bộ truyện.');
+      setSaveError('Vui lòng nhập tên bộ truyện.');
       return;
     }
 
@@ -148,17 +154,30 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
       isHidden: form.isHidden,
     };
 
-    if (editingId) {
-      onUpdateComic(editingId, payload);
-      onNotify(`Đã cập nhật thông tin bộ "${payload.title}".`);
-    } else {
-      onAddComic(payload);
-      onNotify(`Đã thêm bộ truyện mới "${payload.title}".`);
-    }
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      if (editingId) {
+        await onUpdateComic(editingId, payload);
+        onNotify(`Đã cập nhật thông tin bộ "${payload.title}" lên Supabase.`);
+      } else {
+        await onAddComic(payload);
+        onNotify(`Đã thêm bộ truyện mới "${payload.title}" lên Supabase.`);
+      }
 
-    setShowForm(false);
-    setEditingId(null);
-    setForm(EMPTY_FORM);
+      setShowForm(false);
+      setEditingId(null);
+      setForm(EMPTY_FORM);
+    } catch (err) {
+      console.error('[AdminComicsTab] Lỗi lưu bộ truyện lên Supabase:', err);
+      setSaveError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể lưu bộ truyện lên Supabase. Kiểm tra biến môi trường và quyền RLS.'
+      );
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const inputClass =
@@ -188,7 +207,7 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
 
       {showForm && (
         <form
-          onSubmit={handleSubmit}
+          onSubmit={(e) => void handleSubmit(e)}
           className="bg-white dark:bg-[#131C31] border border-[#2563EB]/40 dark:border-[#3B82F6]/40 shadow-sm rounded-2xl p-5 sm:p-6 space-y-5"
         >
           <div className="flex items-center justify-between pb-3 border-b border-[#E2E8F0] dark:border-white/10">
@@ -200,6 +219,7 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
               onClick={() => {
                 setShowForm(false);
                 setEditingId(null);
+                setSaveError(null);
               }}
               className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-[#475569] dark:text-[#CBD5E1] hover:text-[#0F172A] dark:hover:text-white cursor-pointer"
               aria-label="Đóng biểu mẫu"
@@ -207,6 +227,16 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
               <X className="w-5 h-5" />
             </button>
           </div>
+
+          {saveError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-500/15 border border-rose-300 dark:border-rose-500/40 text-xs sm:text-sm text-rose-800 dark:text-rose-200 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <span>{saveError}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-6">
             <div className="space-y-3">
@@ -361,10 +391,21 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <button
                   type="submit"
-                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] text-white font-semibold text-sm inline-flex items-center gap-2 shadow-sm cursor-pointer"
+                  disabled={isSaving || uploadingCover}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] disabled:opacity-60 text-white font-semibold text-sm inline-flex items-center gap-2 shadow-sm cursor-pointer"
                 >
-                  <Check className="w-4 h-4" />
-                  <span>{editingId ? 'Lưu Thay Đổi' : 'Tạo Bộ Truyện'}</span>
+                  {isSaving ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Check className="w-4 h-4" />
+                  )}
+                  <span>
+                    {isSaving
+                      ? 'Đang lưu lên Supabase...'
+                      : editingId
+                        ? 'Lưu Thay Đổi'
+                        : 'Tạo Bộ Truyện'}
+                  </span>
                 </button>
 
                 <button
@@ -453,9 +494,15 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            onDeleteComic(comic.id);
-                            setConfirmDeleteId(null);
-                            onNotify(`Đã xóa bộ truyện "${comic.title}".`);
+                            void (async () => {
+                              try {
+                                await onDeleteComic(comic.id);
+                                setConfirmDeleteId(null);
+                                onNotify(`Đã xóa bộ truyện "${comic.title}" trên Supabase.`);
+                              } catch (err) {
+                                console.error('[AdminComicsTab] Xóa bộ truyện thất bại:', err);
+                              }
+                            })();
                           }}
                           className="min-h-[36px] px-3 rounded-lg bg-rose-600 text-white text-xs font-semibold cursor-pointer"
                         >
@@ -493,12 +540,18 @@ export const AdminComicsTab: React.FC<AdminComicsTabProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onUpdateComic(comic.id, { isHidden: !comic.isHidden });
-                          onNotify(
-                            comic.isHidden
-                              ? `Đã hiển thị bộ "${comic.title}" lên trang chủ.`
-                              : `Đã ẩn bộ "${comic.title}" khỏi trang chủ.`
-                          );
+                          void (async () => {
+                            try {
+                              await onUpdateComic(comic.id, { isHidden: !comic.isHidden });
+                              onNotify(
+                                comic.isHidden
+                                  ? `Đã hiển thị bộ "${comic.title}" lên trang chủ.`
+                                  : `Đã ẩn bộ "${comic.title}" khỏi trang chủ.`
+                              );
+                            } catch (err) {
+                              console.error('[AdminComicsTab] Cập nhật ẩn/hiện thất bại:', err);
+                            }
+                          })();
                         }}
                         className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
                           comic.isHidden

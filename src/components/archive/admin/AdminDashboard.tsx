@@ -31,11 +31,18 @@ interface AdminDashboardProps {
   initialEditChapterNumber?: number;
   initialOpenCreateComic?: boolean;
   onBackHome: () => void;
-  onAddComic: (comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>) => ComicSeries;
-  onUpdateComic: (comicId: string, updates: Partial<ComicSeries>) => void;
-  onDeleteComic: (comicId: string) => void;
-  onSaveChapter: (comicId: string, chapter: ComicChapter, isNew: boolean) => void;
-  onDeleteChapter: (comicId: string, chapterNumber: number) => void;
+  onAddComic: (
+    comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
+  ) => Promise<ComicSeries>;
+  onUpdateComic: (comicId: string, updates: Partial<ComicSeries>) => Promise<void>;
+  onDeleteComic: (comicId: string) => Promise<void>;
+  onSaveChapter: (
+    comicId: string,
+    chapter: ComicChapter,
+    isNew: boolean,
+    onProgress?: (statusText: string) => void
+  ) => Promise<ComicChapter>;
+  onDeleteChapter: (comicId: string, chapterNumber: number) => Promise<void>;
   onToggleChapterPermission: (userId: string, comicId: string, chapterNumber: number) => void;
   onUnlockAllForComic: (userId: string, comicId: string) => void;
   onLockAllForComic: (userId: string, comicId: string) => void;
@@ -323,7 +330,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         comics={comics}
         onClose={() => setRecoveryModalOpen(false)}
         onAssignAsCover={(comicId, idbSrc) => {
-          onUpdateComic(comicId, { coverUrl: idbSrc });
+          void onUpdateComic(comicId, { coverUrl: idbSrc }).catch((err) => {
+            console.error('[AdminDashboard] Lỗi gán ảnh bìa:', err);
+          });
         }}
         onNotify={onNotify}
       />

@@ -3,7 +3,9 @@ import { DEFAULT_TEXT_STYLE } from '../constants/fonts';
 import type { SerializedTextbox } from '../types';
 
 export interface ComicTextbox extends Textbox {
+  objectKind?: 'textbox';
   dialogueId?: string;
+  bubbleId?: string;
   rawText?: string;
   isUppercase?: boolean;
   strokeEnabledFlag?: boolean;
@@ -154,7 +156,9 @@ export function serializeComicTextbox(
     stroke: typeof o.stroke === 'string' ? o.stroke : null,
     strokeWidth: Number(o.strokeWidth || 0),
     shadow: Boolean(o.shadow),
+    objectKind: 'textbox',
     dialogueId: o.dialogueId,
+    bubbleId: o.bubbleId,
     rawText: o.rawText ?? o.text ?? '',
     isUppercase: Boolean(o.isUppercase),
     strokeEnabledFlag: Boolean(o.strokeEnabledFlag),
@@ -202,7 +206,9 @@ export function createHydratedComicTextbox(
       : null,
   }) as ComicTextbox;
 
+  tb.objectKind = 'textbox';
   tb.dialogueId = data.dialogueId;
+  tb.bubbleId = data.bubbleId;
   tb.rawText = data.rawText ?? data.text ?? '';
   tb.isUppercase = Boolean(data.isUppercase);
   tb.strokeEnabledFlag = Boolean(data.strokeEnabledFlag);

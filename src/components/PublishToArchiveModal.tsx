@@ -29,11 +29,8 @@ import {
   detectOrientation,
   measureImageDimensions,
   processUploadedImageFile,
-  saveDataUrlToMediaStore,
 } from '../services/mediaStore';
-import { fetchFirestoreChapterPages } from '../services/firestoreArchive';
 import { fetchChapterPagesFromSupabase } from '../services/supabaseArchive';
-import { isSupabaseConfigured } from '../services/supabaseClient';
 import type { ComicPage as StudioComicPage, WatermarkConfig } from '../types';
 import type {
   ComicChapter,
@@ -57,8 +54,15 @@ interface PublishToArchiveModalProps {
   modeLabel: string;
   watermarkConfig: WatermarkConfig;
   comics: ComicSeries[];
-  onAddComic: (comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>) => ComicSeries;
-  onSaveChapter: (comicId: string, chapter: ComicChapter, isNew: boolean) => void;
+  onAddComic: (
+    comic: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
+  ) => Promise<ComicSeries>;
+  onSaveChapter: (
+    comicId: string,
+    chapter: ComicChapter,
+    isNew: boolean,
+    onProgress?: (statusText: string) => void
+  ) => Promise<ComicChapter>;
   onOpenPublishedInArchive: (comicId: string, chapterNumber: number) => void;
 }
 
@@ -123,7 +127,9 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
   const undoTimerRef = useRef<number | null>(null);
 
   // Step 4: Publishing & Success State
+  const [isCreatingComic, setIsCreatingComic] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
+  const [publishProgressText, setPublishProgressText] = useState<string | null>(null);
   const [publishError, setPublishError] = useState<string | null>(null);
   const [publishedResult, setPublishedResult] = useState<{
     comicId: string;
@@ -262,23 +268,10 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
     );
   }, [selectedComic, chapterTargetMode, selectedExistingChapterNum]);
 
+  // Always fetch latest existing chapter pages directly from Supabase whenever pushing into an existing chapter
   useEffect(() => {
     if (!isOpen) return;
     if (!selectedComic || !targetExistingChapter || existingMergeMode !== 'append') {
-      setLoadedExistingPages([]);
-      setIsLoadingExistingPages(false);
-      setExistingLoadError(null);
-      return;
-    }
-
-    if (targetExistingChapter.pages.length > 0) {
-      setLoadedExistingPages(targetExistingChapter.pages);
-      setIsLoadingExistingPages(false);
-      setExistingLoadError(null);
-      return;
-    }
-
-    if ((targetExistingChapter.pageCount || 0) === 0) {
       setLoadedExistingPages([]);
       setIsLoadingExistingPages(false);
       setExistingLoadError(null);
@@ -292,18 +285,17 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
 
     void (async () => {
       try {
-        const cloudPages = isSupabaseConfigured()
-          ? await fetchChapterPagesFromSupabase(targetExistingChapter.id)
-          : await fetchFirestoreChapterPages(selectedComic.id, targetExistingChapter.id);
+        const cloudPages = await fetchChapterPagesFromSupabase(targetExistingChapter.id);
         if (!cancelled) {
           setLoadedExistingPages(cloudPages);
           setIsLoadingExistingPages(false);
         }
       } catch (err) {
-        console.error('Failed to load existing chapter pages before append:', err);
+        console.error('[PublishToArchiveModal] Failed to load existing chapter pages from Supabase:', err);
         if (!cancelled) {
+          const detail = err instanceof Error ? err.message : String(err);
           setExistingLoadError(
-            `Không tải được ${targetExistingChapter.pageCount || 0} trang cũ của Tập ${targetExistingChapter.chapterNumber}. Hệ thống đã tạm khóa nút Đăng để tránh ghi đè mất ảnh cũ — hãy đóng mở lại hoặc thử lại.`
+            `Không tải được danh sách trang cũ của Tập ${targetExistingChapter.chapterNumber} từ Supabase (${detail}). Hệ thống đã tạm khóa nút Đăng để tránh ghi đè mất ảnh cũ.`
           );
           setIsLoadingExistingPages(false);
         }
@@ -317,20 +309,14 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
     isOpen,
     selectedComic?.id,
     targetExistingChapter?.id,
-    targetExistingChapter?.pages.length,
-    targetExistingChapter?.pageCount,
     existingMergeMode,
   ]);
 
-  // Combine existing chapter pages (if appending) + freshly rendered Studio pages
+  // Combine existing chapter pages (fresh from Supabase if appending) + freshly rendered Studio pages
   useEffect(() => {
     if (!isOpen) return;
     if (chapterTargetMode === 'existing' && existingMergeMode === 'append' && targetExistingChapter) {
-      const sourceExisting =
-        targetExistingChapter.pages.length > 0
-          ? targetExistingChapter.pages
-          : loadedExistingPages;
-      const existingItems: PublishPageItem[] = sourceExisting.map((p) => ({
+      const existingItems: PublishPageItem[] = loadedExistingPages.map((p) => ({
         ...p,
         origin: 'existing',
       }));
@@ -383,7 +369,7 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
     }
   };
 
-  const handleCreateInlineComic = () => {
+  const handleCreateInlineComic = async () => {
     if (!newComicTitle.trim()) {
       setPublishError('Vui lòng nhập tên bộ truyện mới.');
       return;
@@ -393,27 +379,37 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
       .map((g) => g.trim())
       .filter(Boolean);
 
-    const created = onAddComic({
-      title: newComicTitle.trim(),
-      author: newComicAuthor.trim() || 'Ngàn Năm Sông Nile',
-      coverUrl: newComicCover,
-      description:
-        newComicSummary.trim() ||
-        'Tác phẩm được dàn chữ và xuất bản trực tiếp từ Xưởng Dàn Chữ.',
-      genres: genres.length > 0 ? genres : ['Cổ đại'],
-      status: newComicStatus,
-      isPrivateVip: true,
-      isHot: false,
-      isHidden: false,
-    });
-
-    setSelectedComicId(created.id);
-    setShowCreateComic(false);
-    setNewComicTitle('');
-    setNewComicAuthor('');
-    setNewComicSummary('');
-    setNewComicCover('');
+    setIsCreatingComic(true);
     setPublishError(null);
+    try {
+      const created = await onAddComic({
+        title: newComicTitle.trim(),
+        author: newComicAuthor.trim() || 'Ngàn Năm Sông Nile',
+        coverUrl: newComicCover,
+        description:
+          newComicSummary.trim() ||
+          'Tác phẩm được dàn chữ và xuất bản trực tiếp từ Xưởng Dàn Chữ.',
+        genres: genres.length > 0 ? genres : ['Cổ đại'],
+        status: newComicStatus,
+        isPrivateVip: true,
+        isHot: false,
+        isHidden: false,
+      });
+
+      setSelectedComicId(created.id);
+      setShowCreateComic(false);
+      setNewComicTitle('');
+      setNewComicAuthor('');
+      setNewComicSummary('');
+      setNewComicCover('');
+    } catch (err) {
+      console.error('[PublishToArchiveModal] Không thể tạo bộ truyện trên Supabase:', err);
+      setPublishError(
+        err instanceof Error ? err.message : 'Không thể tạo bộ truyện mới trên Supabase.'
+      );
+    } finally {
+      setIsCreatingComic(false);
+    }
   };
 
   const handleUploadThumb = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -628,35 +624,8 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
   const handleConfirmPublish = async () => {
     setPublishError(null);
 
-    let targetComic = selectedComic;
-    if (!targetComic) {
-      if (!newComicTitle.trim()) {
-        setPublishError('Vui lòng chọn một bộ truyện hoặc tạo bộ truyện mới ở Bước 1.');
-        return;
-      }
-      const genres = newComicGenres
-        .split(',')
-        .map((g) => g.trim())
-        .filter(Boolean);
-      targetComic = onAddComic({
-        title: newComicTitle.trim(),
-        author: newComicAuthor.trim() || 'Ngàn Năm Sông Nile',
-        coverUrl: newComicCover,
-        description:
-          newComicSummary.trim() ||
-          'Tác phẩm được dàn chữ và xuất bản trực tiếp từ Xưởng Dàn Chữ.',
-        genres: genres.length > 0 ? genres : ['Cổ đại'],
-        status: newComicStatus,
-        isPrivateVip: true,
-        isHot: false,
-        isHidden: false,
-      });
-      setSelectedComicId(targetComic.id);
-      setShowCreateComic(false);
-    }
-
     if (isLoadingExistingPages) {
-      setPublishError('Đang tải các trang cũ của tập truyện từ đám mây, vui lòng đợi vài giây...');
+      setPublishError('Đang tải các trang cũ của tập truyện từ Supabase, vui lòng đợi vài giây...');
       return;
     }
 
@@ -671,28 +640,52 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
     }
 
     setIsPublishing(true);
+    setPublishProgressText('Đang chuẩn bị dữ liệu đồng bộ lên Supabase...');
     try {
+      let targetComic = selectedComic;
+      if (!targetComic) {
+        if (!newComicTitle.trim()) {
+          setPublishError('Vui lòng chọn một bộ truyện hoặc tạo bộ truyện mới ở Bước 1.');
+          return;
+        }
+        const genres = newComicGenres
+          .split(',')
+          .map((g) => g.trim())
+          .filter(Boolean);
+        setPublishProgressText('Đang tạo bộ truyện mới trên Supabase...');
+        targetComic = await onAddComic({
+          title: newComicTitle.trim(),
+          author: newComicAuthor.trim() || 'Ngàn Năm Sông Nile',
+          coverUrl: newComicCover,
+          description:
+            newComicSummary.trim() ||
+            'Tác phẩm được dàn chữ và xuất bản trực tiếp từ Xưởng Dàn Chữ.',
+          genres: genres.length > 0 ? genres : ['Cổ đại'],
+          status: newComicStatus,
+          isPrivateVip: true,
+          isHot: false,
+          isHidden: false,
+        });
+        setSelectedComicId(targetComic.id);
+        setShowCreateComic(false);
+      }
+
       const finalChapterNum = Math.max(1, Math.floor(Number(chapterNumberInput) || 1));
       const existingChapter = targetComic.chapters.find(
         (c) => c.chapterNumber === finalChapterNum
       );
 
       // Final anti-overwrite safety net: if saving into an existing chapter without explicitly choosing 'replace',
-      // verify all existing cloud pages are present before persisting.
+      // fetch live existing pages from Supabase so old pages are NEVER lost.
       let pagesToPersistSource = [...combinedPages];
       const wantsReplace = chapterTargetMode === 'existing' && existingMergeMode === 'replace';
       if (
         existingChapter &&
         !wantsReplace &&
-        !pagesToPersistSource.some((p) => p.origin === 'existing') &&
-        (existingChapter.pages.length > 0 || (existingChapter.pageCount || 0) > 0)
+        !pagesToPersistSource.some((p) => p.origin === 'existing')
       ) {
-        const recoveredExisting =
-          existingChapter.pages.length > 0
-            ? existingChapter.pages
-            : isSupabaseConfigured()
-              ? await fetchChapterPagesFromSupabase(existingChapter.id)
-              : await fetchFirestoreChapterPages(targetComic.id, existingChapter.id);
+        setPublishProgressText('Đang kiểm tra các trang cũ trên Supabase để tránh ghi đè...');
+        const recoveredExisting = await fetchChapterPagesFromSupabase(existingChapter.id);
         if (recoveredExisting.length > 0) {
           pagesToPersistSource = [
             ...recoveredExisting.map((p) => ({ ...p, origin: 'existing' as const })),
@@ -701,44 +694,25 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
         }
       }
 
-      const persistedPages: ArchiveComicPage[] = [];
-      for (let i = 0; i < pagesToPersistSource.length; i++) {
-        const item = pagesToPersistSource[i];
-        let finalSrc = item.src;
-        let finalWidth = item.width;
-        let finalHeight = item.height;
-        let finalOrientation = item.orientation;
-        if (finalSrc.startsWith('data:image/')) {
-          const saved = await saveDataUrlToMediaStore(finalSrc);
-          finalSrc = saved.src;
-          finalWidth = saved.width || finalWidth;
-          finalHeight = saved.height || finalHeight;
-          finalOrientation = saved.orientation || finalOrientation;
-        }
-        persistedPages.push({
-          id:
-            item.origin === 'existing' && item.id
-              ? item.id
-              : `pg_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
-          src: finalSrc,
-          orientation: finalOrientation,
-          width: finalWidth,
-          height: finalHeight,
-          caption: item.caption || `Trang ${i + 1}`,
-        });
-      }
+      const persistedPages: ArchiveComicPage[] = pagesToPersistSource.map((item, i) => ({
+        id:
+          item.origin === 'existing' && item.id
+            ? item.id
+            : `pg_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+        src: item.src,
+        orientation: item.orientation,
+        width: item.width,
+        height: item.height,
+        caption: item.caption || `Trang ${i + 1}`,
+      }));
 
       let finalThumb = thumbnailUrl.trim();
-      if (finalThumb.startsWith('data:image/')) {
-        const savedThumb = await saveDataUrlToMediaStore(finalThumb);
-        finalThumb = savedThumb.src;
-      }
       if (!finalThumb && persistedPages.length > 0) {
         finalThumb = persistedPages[0].src;
       }
 
       const chapterPayload: ComicChapter = {
-        id: existingChapter?.id || `${targetComic.id}-chap-${finalChapterNum}-${Date.now()}`,
+        id: existingChapter?.id || '',
         comicId: targetComic.id,
         chapterNumber: finalChapterNum,
         title: chapterTitleInput.trim() || `Tập ${finalChapterNum}`,
@@ -747,19 +721,30 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
         pages: persistedPages,
       };
 
-      onSaveChapter(targetComic.id, chapterPayload, !existingChapter);
+      // Strictly AWAIT Cloudinary PNG uploads + Supabase `chapters`/`pages` writes before showing success!
+      const savedChapter = await onSaveChapter(
+        targetComic.id,
+        chapterPayload,
+        !existingChapter,
+        (statusText) => setPublishProgressText(statusText)
+      );
+
       setPublishedResult({
         comicId: targetComic.id,
         comicTitle: targetComic.title,
-        chapterNumber: finalChapterNum,
-        pageCount: persistedPages.length,
+        chapterNumber: savedChapter.chapterNumber,
+        pageCount: savedChapter.pages.length || persistedPages.length,
       });
     } catch (err) {
+      console.error('[PublishToArchiveModal] Xuất bản lên Supabase thất bại:', err);
       setPublishError(
-        err instanceof Error ? err.message : 'Không thể lưu ảnh vào kho lưu trữ Tủ Sách.'
+        err instanceof Error
+          ? err.message
+          : 'Không thể lưu tập truyện lên Supabase / Cloudinary. Kiểm tra console.error để xem chi tiết.'
       );
     } finally {
       setIsPublishing(false);
+      setPublishProgressText(null);
     }
   };
 
@@ -985,11 +970,20 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
                       />
                       <button
                         type="button"
-                        onClick={handleCreateInlineComic}
-                        className="px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        disabled={isCreatingComic}
+                        onClick={() => void handleCreateInlineComic()}
+                        className="px-4 py-2 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Lưu &amp; Chọn Bộ Truyện Này</span>
+                        {isCreatingComic ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {isCreatingComic
+                            ? 'Đang tạo trên Supabase...'
+                            : 'Lưu & Chọn Bộ Truyện Này'}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -1543,9 +1537,9 @@ export const PublishToArchiveModal: React.FC<PublishToArchiveModalProps> = ({
                   )}
                   <span>
                     {isLoadingExistingPages
-                      ? 'Đang tải trang cũ...'
+                      ? 'Đang tải trang cũ từ Supabase...'
                       : isPublishing
-                        ? 'Đang lưu lên Tủ Sách...'
+                        ? publishProgressText || 'Đang tải lên Cloudinary & Supabase...'
                         : 'Xác Nhận Đăng Lên Tủ Sách'}
                   </span>
                 </button>

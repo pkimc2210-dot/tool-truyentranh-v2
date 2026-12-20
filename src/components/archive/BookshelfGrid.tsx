@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, Eye, Lock, Plus, Search, Unlock } from 'lucide-react';
+import { BookOpen, Eye, Loader2, Lock, Plus, Search, Unlock } from 'lucide-react';
 import type { ArchiveUser, ComicSeries, HomeFilter } from '../../types/archive';
 import { formatViews, getUnlockedCountForComic } from '../../services/archiveRepository';
 import { RoyalEmblem } from './RoyalEmblem';
@@ -7,6 +7,7 @@ import { RoyalImage } from './RoyalImage';
 
 interface BookshelfGridProps {
   comics: ComicSeries[];
+  isLoading?: boolean;
   currentUser: ArchiveUser | null;
   searchQuery: string;
   activeFilter: HomeFilter;
@@ -24,6 +25,7 @@ const FILTER_TABS: { id: HomeFilter; label: string }[] = [
 
 export const BookshelfGrid: React.FC<BookshelfGridProps> = ({
   comics,
+  isLoading = false,
   currentUser,
   searchQuery,
   activeFilter,
@@ -122,8 +124,18 @@ export const BookshelfGrid: React.FC<BookshelfGridProps> = ({
         </div>
       )}
 
-      {/* Clean Empty State when Admin has not published any comics yet */}
-      {publishedComics.length === 0 ? (
+      {/* Loading state while fetching live catalog from Supabase */}
+      {isLoading && publishedComics.length === 0 ? (
+        <section className="mt-10 bg-white dark:bg-[#131C31] border border-[#E2E8F0] dark:border-white/10 shadow-sm rounded-2xl p-10 text-center max-w-md mx-auto">
+          <Loader2 className="w-9 h-9 text-[#2563EB] dark:text-[#3B82F6] animate-spin mx-auto mb-3" />
+          <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+            Đang tải Tủ Sách từ Supabase...
+          </h2>
+          <p className="text-xs sm:text-sm text-[#475569] dark:text-[#CBD5E1] mt-1.5">
+            Đang đồng bộ danh sách truyện và các tập mới nhất từ máy chủ.
+          </p>
+        </section>
+      ) : publishedComics.length === 0 ? (
         <section className="mt-10 bg-white dark:bg-[#131C31] border border-[#E2E8F0] dark:border-white/10 shadow-sm rounded-2xl p-8 sm:p-12 text-center max-w-xl mx-auto">
           <RoyalEmblem className="w-20 h-20 mx-auto mb-5" />
           <h2 className="font-display text-xl sm:text-2xl font-bold text-[#0F172A] dark:text-[#F8FAFC]">

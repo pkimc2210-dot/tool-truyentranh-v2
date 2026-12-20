@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -23,14 +24,12 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import { fetchFirestoreChapterPages } from '../../../services/firestoreArchive';
 import {
   detectOrientation,
   measureImageDimensions,
   processUploadedImageFile,
 } from '../../../services/mediaStore';
 import { fetchChapterPagesFromSupabase } from '../../../services/supabaseArchive';
-import { isSupabaseConfigured } from '../../../services/supabaseClient';
 import type {
   ComicChapter,
   ComicPage as ArchiveComicPage,
@@ -44,8 +43,13 @@ interface AdminChaptersTabProps {
   comics: ComicSeries[];
   initialComicId?: string;
   initialChapterNumber?: number;
-  onSaveChapter: (comicId: string, chapter: ComicChapter, isNew: boolean) => void;
-  onDeleteChapter: (comicId: string, chapterNumber: number) => void;
+  onSaveChapter: (
+    comicId: string,
+    chapter: ComicChapter,
+    isNew: boolean,
+    onProgress?: (statusText: string) => void
+  ) => Promise<ComicChapter>;
+  onDeleteChapter: (comicId: string, chapterNumber: number) => Promise<void>;
   onShareChapter?: (comicId: string, chapterNumber: number) => void;
   onNotify: (message: string) => void;
 }
@@ -91,6 +95,9 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
   const [pages, setPages] = useState<ArchiveComicPage[]>([]);
   const [isLoadingCloudPages, setIsLoadingCloudPages] = useState(false);
   const [cloudPagesLoadError, setCloudPagesLoadError] = useState<string | null>(null);
+  const [isSavingChapter, setIsSavingChapter] = useState(false);
+  const [saveProgressText, setSaveProgressText] = useState<string | null>(null);
+  const [saveChapterError, setSaveChapterError] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [uploadingThumb, setUploadingThumb] = useState(false);
@@ -133,33 +140,28 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
         setChapterNumInput(target.chapterNumber);
         setChapterTitleInput(target.title);
         setThumbnailUrl(target.thumbnailUrl || '');
-        if (target.pages.length > 0 || (target.pageCount || 0) === 0) {
-          setPages([...target.pages]);
-          setIsLoadingCloudPages(false);
-        } else {
-          // Chapter pages are lazy-loaded — fetch from Supabase (or fallback) BEFORE allowing edits/saves!
-          setPages([]);
-          setIsLoadingCloudPages(true);
-          void (async () => {
-            try {
-              const cloudPages = isSupabaseConfigured()
-                ? await fetchChapterPagesFromSupabase(target.id)
-                : await fetchFirestoreChapterPages(selectedComic.id, target.id);
-              if (!cancelled) {
-                setPages(cloudPages);
-                setIsLoadingCloudPages(false);
-              }
-            } catch (err) {
-              console.error('Failed to load cloud pages in AdminChaptersTab:', err);
-              if (!cancelled) {
-                setCloudPagesLoadError(
-                  `Không tải được ${target.pageCount || 0} trang cũ của Tập ${target.chapterNumber} từ máy chủ. Đã tạm khóa nút Lưu để tránh ghi đè mất ảnh cũ.`
-                );
-                setIsLoadingCloudPages(false);
-              }
+        setSaveChapterError(null);
+        // Always fetch the latest pages directly from Supabase BEFORE allowing edits/saves
+        setPages([]);
+        setIsLoadingCloudPages(true);
+        void (async () => {
+          try {
+            const cloudPages = await fetchChapterPagesFromSupabase(target.id);
+            if (!cancelled) {
+              setPages(cloudPages);
+              setIsLoadingCloudPages(false);
             }
-          })();
-        }
+          } catch (err) {
+            console.error('[AdminChaptersTab] Failed to load Supabase pages:', err);
+            if (!cancelled) {
+              const detail = err instanceof Error ? err.message : String(err);
+              setCloudPagesLoadError(
+                `Không tải được danh sách trang của Tập ${target.chapterNumber} từ Supabase (${detail}). Đã tạm khóa nút Lưu để tránh ghi đè mất ảnh cũ.`
+              );
+              setIsLoadingCloudPages(false);
+            }
+          }
+        })();
       } else {
         setMode('new');
         setChapterNumInput(1);
@@ -555,14 +557,15 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
     setDraggedIdx(null);
   };
 
-  const handleSavePublish = () => {
-    if (!selectedComic) return;
+  const handleSavePublish = async () => {
+    if (!selectedComic || isSavingChapter) return;
+    setSaveChapterError(null);
     if (isLoadingCloudPages) {
-      onNotify('Đang tải các trang cũ từ đám mây, vui lòng đợi vài giây rồi bấm Lưu.');
+      setSaveChapterError('Đang tải các trang cũ từ Supabase, vui lòng đợi vài giây rồi bấm Lưu.');
       return;
     }
     if (cloudPagesLoadError) {
-      onNotify(cloudPagesLoadError);
+      setSaveChapterError(cloudPagesLoadError);
       return;
     }
     const num = Math.max(1, Math.floor(Number(chapterNumInput) || 1));
@@ -573,7 +576,7 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
     const resolvedThumb = thumbnailUrl.trim() || pages[0]?.src || '';
 
     const chapterPayload: ComicChapter = {
-      id: existingConflict?.id || `${selectedComic.id}-chap-${num}-${Date.now()}`,
+      id: existingConflict?.id || '',
       comicId: selectedComic.id,
       chapterNumber: num,
       title: chapterTitleInput.trim() || `Tập ${num}`,
@@ -582,12 +585,33 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
       pages,
     };
 
-    onSaveChapter(selectedComic.id, chapterPayload, isActuallyNew);
-    setMode('edit');
-    setEditingChapterNumber(num);
-    onNotify(
-      `Đã lưu & xuất bản Tập ${num} của "${selectedComic.title}" (${pages.length} trang).`
-    );
+    setIsSavingChapter(true);
+    setSaveProgressText('Đang tải ảnh PNG nguyên gốc lên Cloudinary & ghi vào Supabase...');
+    try {
+      const saved = await onSaveChapter(
+        selectedComic.id,
+        chapterPayload,
+        isActuallyNew,
+        (statusText) => setSaveProgressText(statusText)
+      );
+      setPages(saved.pages);
+      setThumbnailUrl(saved.thumbnailUrl || '');
+      setMode('edit');
+      setEditingChapterNumber(saved.chapterNumber);
+      onNotify(
+        `Đã lưu & đồng bộ Tập ${saved.chapterNumber} của "${selectedComic.title}" (${saved.pages.length} trang) lên Supabase!`
+      );
+    } catch (err) {
+      console.error('[AdminChaptersTab] Lỗi lưu tập truyện lên Supabase:', err);
+      setSaveChapterError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể lưu tập truyện lên Supabase / Cloudinary. Vui lòng kiểm tra Console.'
+      );
+    } finally {
+      setIsSavingChapter(false);
+      setSaveProgressText(null);
+    }
   };
 
   if (!selectedComic) {
@@ -805,9 +829,22 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      onDeleteChapter(selectedComic.id, editingChapterNumber);
-                      setConfirmDeleteChapter(false);
-                      onNotify(`Đã xóa Tập ${editingChapterNumber} của "${selectedComic.title}".`);
+                      void (async () => {
+                        try {
+                          await onDeleteChapter(selectedComic.id, editingChapterNumber);
+                          setConfirmDeleteChapter(false);
+                          onNotify(
+                            `Đã xóa Tập ${editingChapterNumber} của "${selectedComic.title}" trên Supabase.`
+                          );
+                        } catch (err) {
+                          console.error('[AdminChaptersTab] Lỗi xóa tập trên Supabase:', err);
+                          setSaveChapterError(
+                            err instanceof Error
+                              ? err.message
+                              : 'Không thể xóa tập truyện trên Supabase.'
+                          );
+                        }
+                      })();
                     }}
                     className="min-h-[44px] px-3.5 rounded-xl bg-rose-600 text-white text-xs font-semibold cursor-pointer"
                   >
@@ -993,17 +1030,21 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
 
             <button
               type="button"
-              disabled={isLoadingCloudPages || Boolean(cloudPagesLoadError)}
-              onClick={handleSavePublish}
+              disabled={isLoadingCloudPages || isSavingChapter || Boolean(cloudPagesLoadError)}
+              onClick={() => void handleSavePublish()}
               className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] disabled:opacity-50 text-white font-semibold text-sm inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer"
             >
-              {isLoadingCloudPages ? (
+              {isLoadingCloudPages || isSavingChapter ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
               ) : (
                 <Save className="w-4 h-4" />
               )}
               <span>
-                {isLoadingCloudPages ? 'Đang tải trang cũ...' : 'Lưu & Xuất Bản Tập Truyện'}
+                {isLoadingCloudPages
+                  ? 'Đang tải trang từ Supabase...'
+                  : isSavingChapter
+                    ? saveProgressText || 'Đang lưu lên Supabase...'
+                    : 'Lưu & Xuất Bản Tập Truyện'}
               </span>
             </button>
           </div>
@@ -1012,13 +1053,27 @@ export const AdminChaptersTab: React.FC<AdminChaptersTabProps> = ({
         {isLoadingCloudPages && (
           <div className="p-4 rounded-xl bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 text-xs text-blue-800 dark:text-blue-200 flex items-center gap-2">
             <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-            <span>Đang tải toàn bộ trang hiện có của Tập {chapterNumInput} từ đám mây...</span>
+            <span>Đang tải toàn bộ trang hiện có của Tập {chapterNumInput} từ Supabase...</span>
           </div>
         )}
 
         {cloudPagesLoadError && (
-          <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/35 text-xs text-rose-700 dark:text-rose-200">
-            {cloudPagesLoadError}
+          <div
+            role="alert"
+            className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <span>{cloudPagesLoadError}</span>
+          </div>
+        )}
+
+        {saveChapterError && (
+          <div
+            role="alert"
+            className="p-4 rounded-xl bg-rose-50 dark:bg-rose-500/15 border border-rose-300 dark:border-rose-500/40 text-xs sm:text-sm text-rose-800 dark:text-rose-200 flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <span>{saveChapterError}</span>
           </div>
         )}
 

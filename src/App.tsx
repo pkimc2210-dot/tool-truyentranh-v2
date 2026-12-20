@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { CheckCircle2, Info } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, RefreshCw, X } from 'lucide-react';
 import { AuthModal } from './components/archive/AuthModal';
 import { BookshelfGrid } from './components/archive/BookshelfGrid';
 import { LockedNoticeModal } from './components/archive/LockedNoticeModal';
@@ -19,16 +19,9 @@ import {
 } from './services/archiveRepository';
 import type { AuthUserDTO } from './services/authClient';
 import {
-  deleteChapterFromFirestore,
-  deleteComicFromFirestore,
   fetchFirestoreArchiveCatalog,
-  fetchFirestoreChapterPages,
   grantChapterAccessFirestore,
-  incrementComicViewsFirestore,
-  migrateComicsToFirestore,
   revokeChapterAccessFirestore,
-  saveChapterToFirestore,
-  saveComicToFirestore,
   upsertUserProfileInFirestore,
 } from './services/firestoreArchive';
 import {
@@ -41,10 +34,11 @@ import {
   deleteStoryInSupabase,
   fetchArchiveFromSupabase,
   fetchChapterPagesFromSupabase,
+  incrementStoryViewsInSupabase,
   saveFullChapterInSupabase,
   updateStoryInSupabase,
 } from './services/supabaseArchive';
-import { isSupabaseConfigured } from './services/supabaseClient';
+import { getMissingSupabaseEnvVars, isSupabaseConfigured } from './services/supabaseClient';
 import type {
   ActiveView,
   ArchiveUser,
@@ -177,12 +171,14 @@ export function App() {
   // Theme (Light default for Royal Archive, persisted)
   const [theme, setTheme] = useState<ThemeMode>(() => archiveRepository.loadTheme());
 
-  // Archive data (comics & permissions)
+  // Archive data: stories/chapters/pages ALWAYS come live from Supabase (never stale localStorage cache)
   const initialSnapshot = useMemo(() => archiveRepository.loadSnapshot(), []);
-  const [comics, setComics] = useState<ComicSeries[]>(initialSnapshot.comics);
+  const [comics, setComics] = useState<ComicSeries[]>([]);
   const [users, setUsers] = useState<ArchiveUser[]>(initialSnapshot.users);
   const [snapshotHydrated, setSnapshotHydrated] = useState(false);
   const [cloudArchiveLoaded, setCloudArchiveLoaded] = useState(false);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(true);
+  const [supabaseSyncError, setSupabaseSyncError] = useState<string | null>(null);
 
   // Firebase Auth session (Google Sign-In)
   const [session, setSession] = useState<ActiveSession | null>(null);
@@ -210,7 +206,10 @@ export function App() {
     comicTitle: string;
     chapterNumber: number | null;
   }>({ isOpen: false, comicTitle: '', chapterNumber: null });
-  const [toast, setToast] = useState<{ message: string; kind: 'success' | 'info' } | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    kind: 'success' | 'info' | 'error';
+  } | null>(null);
   const [isBackupBusy, setIsBackupBusy] = useState(false);
   const [backupProgressText, setBackupProgressText] = useState<string | null>(null);
   const [studioReloadKey, setStudioReloadKey] = useState(0);
@@ -219,17 +218,25 @@ export function App() {
   comicsRef.current = comics;
   const usersRef = useRef<ArchiveUser[]>(users);
   usersRef.current = users;
+  const activeViewRef = useRef<ActiveView>(activeView);
+  activeViewRef.current = activeView;
   const loadingChapterKeysRef = useRef<Set<string>>(new Set());
 
-  const showToast = useCallback((message: string, kind: 'success' | 'info' = 'success') => {
-    setToast({ message, kind });
-    if (toastTimerRef.current) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-    }, 3600);
-  }, []);
+  const showToast = useCallback(
+    (message: string, kind: 'success' | 'info' | 'error' = 'success') => {
+      setToast({ message, kind });
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast(null);
+        },
+        kind === 'error' ? 6500 : 3800
+      );
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -252,28 +259,23 @@ export function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Hydrate local IndexedDB snapshot quickly as offline cache before Firestore responds
+  // Hydrate ONLY user list cache from IndexedDB (never load stale comics from browser storage)
   useEffect(() => {
     let active = true;
     archiveRepository
       .loadSnapshotAsync()
       .then((idbSnap) => {
         if (!active) return;
-        if (idbSnap) {
-          if (idbSnap.comics.length > 0 && comicsRef.current.length === 0) {
-            setComics(idbSnap.comics);
-          }
-          if (idbSnap.users.length > 0) {
-            setUsers((prev) => {
-              const merged = [...idbSnap.users];
-              for (const localUser of prev) {
-                if (!merged.some((u) => u.email.toLowerCase() === localUser.email.toLowerCase())) {
-                  merged.push(localUser);
-                }
+        if (idbSnap && idbSnap.users.length > 0) {
+          setUsers((prev) => {
+            const merged = [...idbSnap.users];
+            for (const localUser of prev) {
+              if (!merged.some((u) => u.email.toLowerCase() === localUser.email.toLowerCase())) {
+                merged.push(localUser);
               }
-              return merged;
-            });
-          }
+            }
+            return merged;
+          });
         }
       })
       .finally(() => {
@@ -284,11 +286,11 @@ export function App() {
     };
   }, []);
 
-  // Persist local Archive cache whenever comics or users change (after hydration)
+  // Persist ONLY users cache locally — NEVER persist comics in localStorage/IndexedDB
   useEffect(() => {
     if (!snapshotHydrated) return;
-    archiveRepository.saveSnapshot({ comics, users });
-  }, [comics, users, snapshotHydrated]);
+    archiveRepository.saveSnapshot({ comics: [], users });
+  }, [users, snapshotHydrated]);
 
   // Primary Authentication: Firebase Google Sign-In observer
   useEffect(() => {
@@ -373,67 +375,118 @@ export function App() {
     }
   }, [isAdmin, workspaceTab, activeView.name]);
 
-  // Fetch chapter pages on demand from Supabase (or Firestore fallback) when opening a chapter
+  // ALWAYS fetch the latest ordered pages directly from Supabase when opening a chapter
   const ensureChapterPagesLoaded = useCallback(
     async (comicId: string, chapterNumber: number) => {
       const targetComic = comicsRef.current.find((c) => c.id === comicId);
       const targetCh = targetComic?.chapters.find((ch) => ch.chapterNumber === chapterNumber);
       if (!targetCh) return;
-      if (targetCh.pages.length > 0 || (targetCh.pageCount || 0) === 0) return;
 
       const key = `${comicId}:${targetCh.id}`;
       if (loadingChapterKeysRef.current.has(key)) return;
       loadingChapterKeysRef.current.add(key);
 
       try {
-        const loadedPages = isSupabaseConfigured()
-          ? await fetchChapterPagesFromSupabase(targetCh.id)
-          : await fetchFirestoreChapterPages(comicId, targetCh.id);
-        if (loadedPages.length > 0) {
-          setComics((prev) =>
-            prev.map((c) => {
-              if (c.id !== comicId) return c;
-              return {
-                ...c,
-                chapters: c.chapters.map((ch) =>
-                  ch.id === targetCh.id
-                    ? { ...ch, pages: loadedPages, pageCount: loadedPages.length }
-                    : ch
-                ),
-              };
-            })
-          );
-        }
+        const loadedPages = await fetchChapterPagesFromSupabase(targetCh.id);
+        setComics((prev) =>
+          prev.map((c) => {
+            if (c.id !== comicId) return c;
+            return {
+              ...c,
+              chapters: c.chapters.map((ch) =>
+                ch.id === targetCh.id
+                  ? {
+                      ...ch,
+                      pages: loadedPages,
+                      pageCount: loadedPages.length,
+                      thumbnailUrl: ch.thumbnailUrl || loadedPages[0]?.src,
+                    }
+                  : ch
+              ),
+            };
+          })
+        );
       } catch (err) {
-        console.warn('Could not load chapter pages:', err);
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải danh sách trang của tập truyện từ Supabase.';
+        console.error('[App] Lỗi tải trang tập truyện từ Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
       } finally {
         loadingChapterKeysRef.current.delete(key);
       }
     },
-    []
+    [showToast]
   );
 
-  // Load Archive catalog from Supabase (primary) and user permissions from Firestore
-  const refreshFromFirestore = useCallback(
-    async (userEmail: string | null, userIsAdmin: boolean, _token: string | null) => {
-      try {
-        if (isSupabaseConfigured()) {
-          try {
-            const supabaseStories = await fetchArchiveFromSupabase(userIsAdmin);
-            setComics(supabaseStories);
-          } catch (sbErr) {
-            console.warn('Could not load archive catalog from Supabase:', sbErr);
-          }
-        }
+  // Load Archive catalog directly from Supabase (single source of truth) and permissions from Firestore
+  const refreshCatalogAndPermissions = useCallback(
+    async (
+      userEmail: string | null,
+      userIsAdmin: boolean,
+      _token: string | null,
+      options?: { silent?: boolean }
+    ) => {
+      if (!options?.silent) {
+        setIsLoadingCatalog(true);
+      }
 
+      // 1. Load live stories & chapters strictly from Supabase
+      if (!isSupabaseConfigured()) {
+        const missing = getMissingSupabaseEnvVars();
+        const msg = `Chưa cấu hình biến môi trường Supabase (${missing.join(', ')}) trên môi trường hiện tại. Hãy thêm các biến này trong phần Environment Variables của Cloudflare Pages / Vercel (hoặc file .env) để đồng bộ dữ liệu truyện giữa máy tính và điện thoại.`;
+        console.warn('[App] Chưa cấu hình Supabase trên môi trường hiện tại:', { missing });
+        setSupabaseSyncError(msg);
+        setComics([]);
+        setIsLoadingCatalog(false);
+        setCloudArchiveLoaded(true);
+      } else {
+        try {
+          const supabaseStories = await fetchArchiveFromSupabase(userIsAdmin);
+          setSupabaseSyncError(null);
+          setComics((prev) => {
+            // Preserve currently opened reader pages momentarily to avoid screen flash while live pages reload
+            const currentView = activeViewRef.current;
+            if (currentView.name !== 'reader') return supabaseStories;
+            const prevComic = prev.find((c) => c.id === currentView.comicId);
+            const prevCh = prevComic?.chapters.find(
+              (ch) => ch.chapterNumber === currentView.chapterNumber
+            );
+            if (!prevCh || prevCh.pages.length === 0) return supabaseStories;
+            return supabaseStories.map((story) => {
+              if (story.id !== currentView.comicId) return story;
+              return {
+                ...story,
+                chapters: story.chapters.map((ch) =>
+                  ch.id === prevCh.id ? { ...ch, pages: prevCh.pages } : ch
+                ),
+              };
+            });
+          });
+        } catch (sbErr) {
+          const msg =
+            sbErr instanceof Error
+              ? sbErr.message
+              : 'Không thể tải dữ liệu Tủ Sách từ Supabase. Kiểm tra kết nối mạng, bảng dữ liệu và quyền RLS.';
+          console.error('[App] Lỗi đồng bộ Tủ Sách từ Supabase:', sbErr);
+          setSupabaseSyncError(msg);
+          if (!options?.silent) {
+            showToast(msg, 'error');
+          }
+        } finally {
+          setIsLoadingCatalog(false);
+          setCloudArchiveLoaded(true);
+        }
+      }
+
+      // 2. Load Gmail reader permissions from Firestore (non-blocking for Supabase catalog)
+      try {
         const result = await fetchFirestoreArchiveCatalog({
           isAdmin: userIsAdmin,
           userEmail,
         });
-
-        if (!isSupabaseConfigured() && result.comics.length > 0) {
-          setComics(result.comics);
-        }
 
         if (userIsAdmin) {
           setUsers((prev) => {
@@ -463,31 +516,54 @@ export function App() {
           });
         }
       } catch (err) {
-        console.warn('Could not load archive catalog:', err);
-      } finally {
-        setCloudArchiveLoaded(true);
+        console.warn('[App] Could not load reader permissions from Firestore:', err);
       }
     },
-    []
+    [showToast]
   );
 
   useEffect(() => {
-    if (!snapshotHydrated || !authReady) return;
-    void refreshFromFirestore(
+    if (!authReady) return;
+    void refreshCatalogAndPermissions(
       session?.user?.email || null,
       isAdmin,
       session?.token || null
     );
   }, [
-    snapshotHydrated,
     authReady,
     session?.user?.email,
     session?.token,
     isAdmin,
-    refreshFromFirestore,
+    refreshCatalogAndPermissions,
   ]);
 
-  // Safety: whenever Reader view is active, make sure chapter pages are loaded
+  // Refresh live Supabase catalog whenever the user returns to the browser tab/device
+  useEffect(() => {
+    if (!authReady) return;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && workspaceTab === 'archive') {
+        void refreshCatalogAndPermissions(
+          session?.user?.email || null,
+          isAdmin,
+          session?.token || null,
+          { silent: true }
+        );
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    authReady,
+    workspaceTab,
+    session?.user?.email,
+    session?.token,
+    isAdmin,
+    refreshCatalogAndPermissions,
+  ]);
+
+  // Whenever Reader view is active, always fetch fresh pages from Supabase
   useEffect(() => {
     if (activeView.name !== 'reader' || !cloudArchiveLoaded) return;
     void ensureChapterPagesLoaded(activeView.comicId, activeView.chapterNumber);
@@ -561,16 +637,16 @@ export function App() {
 
       const adminLogin = dto.role === 'admin';
       setCloudArchiveLoaded(false);
-      await refreshFromFirestore(dto.email, adminLogin, token);
+      await refreshCatalogAndPermissions(dto.email, adminLogin, token);
 
       if (adminLogin) {
-        showToast('Chào mừng Quản trị viên! Đã kết nối Firebase Tủ Sách & Xưởng Dàn Chữ.');
+        showToast('Chào mừng Quản trị viên! Đã kết nối Supabase Tủ Sách & Xưởng Dàn Chữ.');
       } else {
         setWorkspaceTab('archive');
         showToast(`Đăng nhập Google thành công. Xin chào ${dto.name}!`);
       }
     },
-    [refreshFromFirestore, showToast]
+    [refreshCatalogAndPermissions, showToast]
   );
 
   const handleLogout = useCallback(() => {
@@ -592,10 +668,16 @@ export function App() {
       }
       setWorkspaceTab(tab);
       if (tab === 'archive') {
+        void refreshCatalogAndPermissions(
+          session?.user?.email || null,
+          isAdmin,
+          session?.token || null,
+          { silent: true }
+        );
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
     },
-    [isAdmin]
+    [isAdmin, refreshCatalogAndPermissions, session?.token, session?.user?.email]
   );
 
   const handleSwitchToArchiveFromStudio = useCallback(
@@ -604,17 +686,29 @@ export function App() {
       if (openAdmin && isAdmin) {
         setActiveView({ name: 'admin', initialTab: 'chapters' });
       }
+      void refreshCatalogAndPermissions(
+        session?.user?.email || null,
+        isAdmin,
+        session?.token || null,
+        { silent: true }
+      );
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [isAdmin]
+    [isAdmin, refreshCatalogAndPermissions, session?.token, session?.user?.email]
   );
 
-  // Navigation handlers for Tab 1 (Royal Archive)
+  // Navigation handlers for Tab 1 (Royal Archive) — always refresh latest data from Supabase
   const handleNavigateHome = useCallback(() => {
     setWorkspaceTab('archive');
     setActiveView({ name: 'home' });
+    void refreshCatalogAndPermissions(
+      session?.user?.email || null,
+      isAdmin,
+      session?.token || null,
+      { silent: true }
+    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  }, [isAdmin, refreshCatalogAndPermissions, session?.token, session?.user?.email]);
 
   const handleNavigateAdmin = useCallback(() => {
     if (!isAdmin) {
@@ -623,13 +717,28 @@ export function App() {
     }
     setWorkspaceTab('archive');
     setActiveView({ name: 'admin', initialTab: 'comics' });
+    void refreshCatalogAndPermissions(
+      session?.user?.email || null,
+      isAdmin,
+      session?.token || null,
+      { silent: true }
+    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [isAdmin]);
+  }, [isAdmin, refreshCatalogAndPermissions, session?.token, session?.user?.email]);
 
-  const handleSelectComic = useCallback((comicId: string) => {
-    setActiveView({ name: 'series', comicId });
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  const handleSelectComic = useCallback(
+    (comicId: string) => {
+      setActiveView({ name: 'series', comicId });
+      void refreshCatalogAndPermissions(
+        session?.user?.email || null,
+        isAdmin,
+        session?.token || null,
+        { silent: true }
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [isAdmin, refreshCatalogAndPermissions, session?.token, session?.user?.email]
+  );
 
   const handleOpenChapter = useCallback(
     (comicId: string, chapterNumber: number) => {
@@ -643,10 +752,11 @@ export function App() {
         });
         return;
       }
+      const nextViews = targetComic.views + 1;
       setComics((prev) =>
-        prev.map((c) => (c.id === comicId ? { ...c, views: c.views + 1 } : c))
+        prev.map((c) => (c.id === comicId ? { ...c, views: nextViews } : c))
       );
-      void incrementComicViewsFirestore(comicId, targetComic.views);
+      void incrementStoryViewsInSupabase(comicId, nextViews);
       setActiveView({ name: 'reader', comicId, chapterNumber });
       void ensureChapterPagesLoaded(comicId, chapterNumber);
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -665,178 +775,154 @@ export function App() {
     [ensureChapterPagesLoaded, showToast]
   );
 
-  // Admin CRUD handlers (unified Supabase DB + Cloudinary WebP 0.85 storage)
+  // Admin CRUD handlers — STRICTLY await Supabase & Cloudinary before updating UI state (no fake success)
   const handleAddComic = useCallback(
-    (comicInput: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>): ComicSeries => {
-      const tempId = `comic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const newComic: ComicSeries = {
-        ...comicInput,
-        id: tempId,
-        views: 0,
-        updatedAt: new Date().toISOString(),
-        chapters: [],
-      };
-      setComics((prev) => [newComic, ...prev]);
-      if (isAdmin) {
-        void (async () => {
-          try {
-            if (isSupabaseConfigured()) {
-              const saved = await createStoryInSupabase(comicInput);
-              setComics((prev) => prev.map((c) => (c.id === tempId ? saved : c)));
-            } else {
-              const saved = await saveComicToFirestore(newComic);
-              setComics((prev) =>
-                prev.map((c) => (c.id === saved.id ? { ...c, coverUrl: saved.coverUrl } : c))
-              );
-            }
-          } catch (err) {
-            console.error('Failed to save new comic:', err);
-            showToast(
-              err instanceof Error
-                ? err.message
-                : 'Không thể lưu bộ truyện lên Supabase / Cloudinary. Vui lòng thử lại.',
-              'info'
-            );
-          }
-        })();
+    async (
+      comicInput: Omit<ComicSeries, 'id' | 'views' | 'updatedAt' | 'chapters'>
+    ): Promise<ComicSeries> => {
+      if (!isAdmin) {
+        const err = new Error('Chỉ Quản trị viên mới có quyền tạo bộ truyện mới.');
+        console.error('[App] handleAddComic bị từ chối:', err);
+        throw err;
       }
-      return newComic;
+      try {
+        const saved = await createStoryInSupabase(comicInput);
+        setSupabaseSyncError(null);
+        setComics((prev) => [saved, ...prev.filter((c) => c.id !== saved.id)]);
+        return saved;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể lưu bộ truyện lên Supabase / Cloudinary. Vui lòng thử lại.';
+        console.error('[App] Lỗi tạo bộ truyện trên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
+      }
     },
     [isAdmin, showToast]
   );
 
   const handleUpdateComic = useCallback(
-    (comicId: string, updates: Partial<ComicSeries>) => {
-      if (!isAdmin) return;
-      const existing = comicsRef.current.find((c) => c.id === comicId);
-      if (!existing) return;
-      const updatedComic: ComicSeries = {
-        ...existing,
-        ...updates,
-        updatedAt: new Date().toISOString(),
-      };
-      setComics((prev) => prev.map((c) => (c.id === comicId ? updatedComic : c)));
-      void (async () => {
-        try {
-          if (isSupabaseConfigured()) {
-            await updateStoryInSupabase(comicId, updates);
-          } else {
-            const saved = await saveComicToFirestore(updatedComic);
-            setComics((prev) =>
-              prev.map((c) => (c.id === saved.id ? { ...c, coverUrl: saved.coverUrl } : c))
-            );
-          }
-        } catch (err) {
-          console.error('Failed to update comic:', err);
-          showToast('Không thể cập nhật bộ truyện lên máy chủ.', 'info');
-        }
-      })();
+    async (comicId: string, updates: Partial<ComicSeries>): Promise<void> => {
+      if (!isAdmin) {
+        throw new Error('Chỉ Quản trị viên mới có quyền cập nhật bộ truyện.');
+      }
+      try {
+        const appliedUpdates = await updateStoryInSupabase(comicId, updates);
+        setSupabaseSyncError(null);
+        setComics((prev) =>
+          prev.map((c) =>
+            c.id === comicId
+              ? { ...c, ...appliedUpdates, updatedAt: new Date().toISOString() }
+              : c
+          )
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể cập nhật bộ truyện trên Supabase.';
+        console.error('[App] Lỗi cập nhật bộ truyện trên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
+      }
     },
     [isAdmin, showToast]
   );
 
   const handleDeleteComic = useCallback(
-    (comicId: string) => {
-      if (!isAdmin) return;
-      const targetComic = comicsRef.current.find((c) => c.id === comicId);
-      setComics((prev) => prev.filter((c) => c.id !== comicId));
-      setUsers((prev) =>
-        prev.map((u) => {
-          if (!u.permissions[comicId]) return u;
-          const nextPerm = { ...u.permissions };
-          delete nextPerm[comicId];
-          return { ...u, permissions: nextPerm };
-        })
-      );
-      if (targetComic) {
-        const delPromise = isSupabaseConfigured()
-          ? deleteStoryInSupabase(comicId)
-          : deleteComicFromFirestore(targetComic);
-        void delPromise.catch((err) => {
-          console.error('Failed to delete comic:', err);
-          showToast('Không thể xóa bộ truyện trên máy chủ.', 'info');
-        });
+    async (comicId: string): Promise<void> => {
+      if (!isAdmin) {
+        throw new Error('Chỉ Quản trị viên mới có quyền xóa bộ truyện.');
+      }
+      try {
+        await deleteStoryInSupabase(comicId);
+        setSupabaseSyncError(null);
+        setComics((prev) => prev.filter((c) => c.id !== comicId));
+        setUsers((prev) =>
+          prev.map((u) => {
+            if (!u.permissions[comicId]) return u;
+            const nextPerm = { ...u.permissions };
+            delete nextPerm[comicId];
+            return { ...u, permissions: nextPerm };
+          })
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể xóa bộ truyện trên Supabase.';
+        console.error('[App] Lỗi xóa bộ truyện trên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
       }
     },
     [isAdmin, showToast]
   );
 
   const handleSaveChapter = useCallback(
-    (comicId: string, chapter: ComicChapter, _isNew: boolean) => {
-      if (!isAdmin) return;
-      const chapterWithCount: ComicChapter = {
-        ...chapter,
-        pageCount: chapter.pages.length,
-      };
-      setComics((prev) =>
-        prev.map((comic) => {
-          if (comic.id !== comicId) return comic;
-          const exists = comic.chapters.some(
-            (ch) => ch.chapterNumber === chapterWithCount.chapterNumber
-          );
-          const nextChapters = exists
-            ? comic.chapters.map((ch) =>
-                ch.chapterNumber === chapterWithCount.chapterNumber
-                  ? chapterWithCount
-                  : ch
-              )
-            : [...comic.chapters, chapterWithCount];
-          nextChapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
-          return {
-            ...comic,
-            chapters: nextChapters,
-            updatedAt: new Date().toISOString(),
-          };
-        })
-      );
+    async (
+      comicId: string,
+      chapter: ComicChapter,
+      _isNew: boolean,
+      onProgress?: (statusText: string) => void
+    ): Promise<ComicChapter> => {
+      if (!isAdmin) {
+        throw new Error('Chỉ Quản trị viên mới có quyền lưu và xuất bản tập truyện.');
+      }
+      const parentComic = comicsRef.current.find((c) => c.id === comicId);
+      try {
+        const savedChapter = await saveFullChapterInSupabase({
+          storyId: comicId,
+          storyTitle: parentComic?.title || 'bo-truyen',
+          chapter: {
+            ...chapter,
+            pageCount: chapter.pages.length,
+          },
+          onProgress,
+        });
+        setSupabaseSyncError(null);
 
-      void (async () => {
-        try {
-          const parentComic = comicsRef.current.find((c) => c.id === comicId);
-          if (isSupabaseConfigured()) {
-            const savedChapter = await saveFullChapterInSupabase({
-              storyId: comicId,
-              storyTitle: parentComic?.title || 'bo-truyen',
-              chapter: chapterWithCount,
-            });
-            setComics((prev) =>
-              prev.map((c) => {
-                if (c.id !== comicId) return c;
-                return {
-                  ...c,
-                  chapters: c.chapters.map((ch) =>
-                    ch.chapterNumber === savedChapter.chapterNumber ? savedChapter : ch
-                  ),
-                };
-              })
+        setComics((prev) =>
+          prev.map((comic) => {
+            if (comic.id !== comicId) return comic;
+            const exists = comic.chapters.some(
+              (ch) =>
+                ch.id === savedChapter.id ||
+                ch.chapterNumber === savedChapter.chapterNumber
             );
-          } else {
-            if (parentComic) {
-              await saveComicToFirestore(parentComic);
-            }
-            const savedChapter = await saveChapterToFirestore(comicId, chapterWithCount);
-            setComics((prev) =>
-              prev.map((c) => {
-                if (c.id !== comicId) return c;
-                return {
-                  ...c,
-                  chapters: c.chapters.map((ch) =>
-                    ch.chapterNumber === savedChapter.chapterNumber ? savedChapter : ch
-                  ),
-                };
-              })
-            );
-          }
-        } catch (err) {
-          console.error('Failed to save chapter:', err);
-          showToast(
-            err instanceof Error
-              ? err.message
-              : 'Lỗi lưu tập truyện lên Cloudinary / Supabase.',
-            'info'
-          );
-        }
-      })();
+            const nextChapters = exists
+              ? comic.chapters.map((ch) =>
+                  ch.id === savedChapter.id ||
+                  ch.chapterNumber === savedChapter.chapterNumber
+                    ? savedChapter
+                    : ch
+                )
+              : [...comic.chapters, savedChapter];
+            nextChapters.sort((a, b) => a.chapterNumber - b.chapterNumber);
+            return {
+              ...comic,
+              chapters: nextChapters,
+              updatedAt: new Date().toISOString(),
+            };
+          })
+        );
+
+        return savedChapter;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Lỗi lưu tập truyện lên Cloudinary / Supabase.';
+        console.error('[App] Lỗi lưu tập truyện lên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
+      }
     },
     [isAdmin, showToast]
   );
@@ -893,45 +979,52 @@ export function App() {
   );
 
   const handleDeleteChapter = useCallback(
-    (comicId: string, chapterNumber: number) => {
-      if (!isAdmin) return;
+    async (comicId: string, chapterNumber: number): Promise<void> => {
+      if (!isAdmin) {
+        throw new Error('Chỉ Quản trị viên mới có quyền xóa tập truyện.');
+      }
       const targetComic = comicsRef.current.find((c) => c.id === comicId);
       const targetChapter = targetComic?.chapters.find(
         (ch) => ch.chapterNumber === chapterNumber
       );
+      if (!targetChapter) return;
 
-      setComics((prev) =>
-        prev.map((comic) => {
-          if (comic.id !== comicId) return comic;
-          return {
-            ...comic,
-            chapters: comic.chapters.filter((ch) => ch.chapterNumber !== chapterNumber),
-            updatedAt: new Date().toISOString(),
-          };
-        })
-      );
-      setUsers((prev) =>
-        prev.map((u) => {
-          const list = u.permissions[comicId];
-          if (!list) return u;
-          return {
-            ...u,
-            permissions: {
-              ...u.permissions,
-              [comicId]: list.filter((n) => n !== chapterNumber),
-            },
-          };
-        })
-      );
+      try {
+        await deleteChapterInSupabase(targetChapter.id);
+        setSupabaseSyncError(null);
 
-      if (targetChapter) {
-        const delPromise = isSupabaseConfigured()
-          ? deleteChapterInSupabase(targetChapter.id)
-          : deleteChapterFromFirestore(comicId, targetChapter.id);
-        void delPromise.catch((err) => {
-          console.error('Failed to delete chapter:', err);
-          showToast('Không thể xóa tập truyện trên máy chủ.', 'info');
-        });
+        setComics((prev) =>
+          prev.map((comic) => {
+            if (comic.id !== comicId) return comic;
+            return {
+              ...comic,
+              chapters: comic.chapters.filter((ch) => ch.chapterNumber !== chapterNumber),
+              updatedAt: new Date().toISOString(),
+            };
+          })
+        );
+        setUsers((prev) =>
+          prev.map((u) => {
+            const list = u.permissions[comicId];
+            if (!list) return u;
+            return {
+              ...u,
+              permissions: {
+                ...u.permissions,
+                [comicId]: list.filter((n) => n !== chapterNumber),
+              },
+            };
+          })
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Không thể xóa tập truyện trên Supabase.';
+        console.error('[App] Lỗi xóa tập truyện trên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
+        throw err instanceof Error ? err : new Error(msg);
       }
     },
     [isAdmin, showToast]
@@ -1166,24 +1259,49 @@ export function App() {
           onProgress: (text) => setBackupProgressText(text),
         });
 
-        setBackupProgressText('Đang lưu Tủ Sách & ảnh các tập lên đám mây...');
-        const persistedComics = await migrateComicsToFirestore(result.comics, (text) =>
-          setBackupProgressText(text)
-        );
-        setComics(persistedComics);
+        setBackupProgressText('Đang lưu Tủ Sách & ảnh PNG lên Cloudinary + Supabase...');
+        const comicIdRemap = new Map<string, string>();
+        for (const importedComic of result.comics) {
+          setBackupProgressText(`Đang tạo bộ truyện "${importedComic.title}" trên Supabase...`);
+          const createdStory = await createStoryInSupabase({
+            title: importedComic.title,
+            author: importedComic.author,
+            coverUrl: importedComic.coverUrl,
+            description: importedComic.description,
+            genres: importedComic.genres,
+            status: importedComic.status,
+            isPrivateVip: importedComic.isPrivateVip,
+            isHot: importedComic.isHot,
+            isHidden: importedComic.isHidden,
+          });
+          comicIdRemap.set(importedComic.id, createdStory.id);
 
-        // Push restored Gmail chapter permissions to Firestore
+          for (const ch of importedComic.chapters) {
+            await saveFullChapterInSupabase({
+              storyId: createdStory.id,
+              storyTitle: createdStory.title,
+              chapter: { ...ch, id: '' },
+              onProgress: (text) =>
+                setBackupProgressText(`${createdStory.title} — Tập ${ch.chapterNumber}: ${text}`),
+            });
+          }
+        }
+
+        await refreshCatalogAndPermissions(session.user.email, true, session.token);
+
+        // Push restored Gmail chapter permissions to Firestore (mapped to new Supabase story UUIDs)
         const entries = Object.entries(result.permissionsByEmail);
         if (entries.length > 0) {
           setBackupProgressText('Đang khôi phục danh sách Gmail được cấp quyền...');
           for (const [email, comicMap] of entries) {
-            for (const [comicId, chNums] of Object.entries(comicMap)) {
+            for (const [oldComicId, chNums] of Object.entries(comicMap)) {
+              const mappedId = comicIdRemap.get(oldComicId) || oldComicId;
               if (Array.isArray(chNums) && chNums.length > 0) {
                 try {
                   await grantChapterAccessFirestore({
                     adminUid: session.user.id,
                     emails: [email],
-                    comicId,
+                    comicId: mappedId,
                     chapterNumbers: chNums,
                   });
                 } catch {
@@ -1192,7 +1310,6 @@ export function App() {
               }
             }
           }
-          setUsers((prev) => mergePermissionsByEmailIntoUsers(prev, result.permissionsByEmail));
         }
 
         if (result.studioRestored) {
@@ -1200,18 +1317,28 @@ export function App() {
         }
 
         showToast(
-          `Khôi phục lên Firebase xong: ${result.comicCount} bộ truyện, ${result.chapterCount} tập và ${result.studioPageCount} trang Xưởng Dàn Chữ!`
+          `Khôi phục lên Supabase xong: ${result.comicCount} bộ truyện, ${result.chapterCount} tập và ${result.studioPageCount} trang Xưởng Dàn Chữ!`
         );
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Không thể khôi phục từ tệp sao lưu (.ZIP).';
-        showToast(msg, 'info');
+        console.error('[App] Lỗi khôi phục bản sao lưu lên Supabase:', err);
+        setSupabaseSyncError(msg);
+        showToast(msg, 'error');
       } finally {
         setIsBackupBusy(false);
         setBackupProgressText(null);
       }
     },
-    [isAdmin, isBackupBusy, session?.token, session?.user?.id, showToast]
+    [
+      isAdmin,
+      isBackupBusy,
+      refreshCatalogAndPermissions,
+      session?.token,
+      session?.user?.email,
+      session?.user?.id,
+      showToast,
+    ]
   );
 
   // Active comic for Series Detail or Reader
@@ -1288,9 +1415,51 @@ export function App() {
         )}
 
         <main className="flex-1">
+          {supabaseSyncError && (
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 pt-4">
+              <div
+                role="alert"
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-500/40 text-rose-900 dark:text-rose-100 shadow-xs"
+              >
+                <div className="flex items-start gap-2.5 text-xs sm:text-sm leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Lỗi đồng bộ dữ liệu với Supabase</p>
+                    <p className="mt-0.5 text-rose-800 dark:text-rose-200">{supabaseSyncError}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void refreshCatalogAndPermissions(
+                        session?.user?.email || null,
+                        isAdmin,
+                        session?.token || null
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Thử tải lại</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSupabaseSyncError(null)}
+                    aria-label="Đóng thông báo lỗi"
+                    className="p-1.5 rounded-lg hover:bg-rose-200/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {activeView.name === 'home' && (
             <BookshelfGrid
               comics={comics}
+              isLoading={isLoadingCatalog}
               currentUser={currentUser}
               searchQuery={searchQuery}
               activeFilter={activeFilter}
@@ -1491,16 +1660,24 @@ export function App() {
       {/* Global Toast Notification */}
       {toast && (
         <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white border border-white/15 shadow-2xl text-xs sm:text-sm font-medium max-w-[92vw]"
+          role={toast.kind === 'error' ? 'alert' : 'status'}
+          aria-live={toast.kind === 'error' ? 'assertive' : 'polite'}
+          className={`fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[70] flex items-center gap-2.5 px-4 py-2.5 rounded-xl border shadow-2xl text-xs sm:text-sm font-medium max-w-[92vw] ${
+            toast.kind === 'error'
+              ? 'bg-rose-700 text-white border-rose-400/50'
+              : 'bg-slate-900 dark:bg-slate-800 text-white border-white/15'
+          }`}
         >
           {toast.kind === 'success' ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : toast.kind === 'error' ? (
+            <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0" />
           ) : (
             <Info className="w-4 h-4 text-sky-400 shrink-0" />
           )}
-          <span className="truncate">{toast.message}</span>
+          <span className={toast.kind === 'error' ? 'line-clamp-3' : 'truncate'}>
+            {toast.message}
+          </span>
         </div>
       )}
     </>

@@ -2,6 +2,7 @@ import { FabricImage, StaticCanvas } from 'fabric';
 import JSZip from 'jszip';
 import type { ComicPage, WatermarkConfig } from '../types';
 import { sanitizeExportPageName } from './pageNaming';
+import { createHydratedComicBubble } from './speechBubbles';
 import { createHydratedComicTextbox, loadHtmlImageDecoded } from './textboxCoords';
 import { getActiveWatermarkSrc } from './watermark';
 
@@ -39,7 +40,7 @@ export async function createThumbnailFromDataUrl(
 
 /**
  * Renders any ComicPage offscreen at 100% original native color-page resolution
- * (Color Background + Fabric Textboxes + optional Watermark overlay).
+ * (Color Background + Fabric Speech Bubbles & Textboxes + optional Watermark overlay).
  */
 export async function renderComicPageToDataUrl(
   page: ComicPage,
@@ -54,13 +55,13 @@ export async function renderComicPageToDataUrl(
   const pageH = htmlImg.naturalHeight || page.colorHeight || 1280;
 
   // Never downscale! Keep 100% original resolution for high-res images (>= 1800px).
-  // If a low-res scan (< 1800px, e.g. 480x367) has typeset dialogue boxes, upscale the
-  // vector export canvas up to 3x (targeting >= 1800px longest side) so dialogue text
-  // is rasterized natively at crisp vector resolution instead of pixelated low-res pixels.
-  const hasTypesetText = Array.isArray(page.canvasObjects) && page.canvasObjects.length > 0;
+  // If a low-res scan (< 1800px, e.g. 480x367) has typeset dialogue boxes or vector bubbles, upscale the
+  // vector export canvas up to 3x (targeting >= 1800px longest side) so dialogue text & bubbles
+  // are rasterized natively at crisp vector resolution instead of pixelated low-res pixels.
+  const hasVectorLayers = Array.isArray(page.canvasObjects) && page.canvasObjects.length > 0;
   const longestSide = Math.max(pageW, pageH);
   const exportScale =
-    hasTypesetText && longestSide > 0 && longestSide < 1800
+    hasVectorLayers && longestSide > 0 && longestSide < 1800
       ? Math.min(3, Math.max(1, 1800 / longestSide))
       : 1;
 
@@ -95,8 +96,13 @@ export async function renderComicPageToDataUrl(
     staticCanvas.backgroundImage = bgImg;
 
     for (const data of page.canvasObjects || []) {
-      const tb = createHydratedComicTextbox(data, pageW, pageH);
-      staticCanvas.add(tb);
+      if (data.objectKind === 'bubble') {
+        const bubble = createHydratedComicBubble(data, pageW, pageH);
+        staticCanvas.add(bubble);
+      } else {
+        const tb = createHydratedComicTextbox(data, pageW, pageH);
+        staticCanvas.add(tb);
+      }
     }
 
     staticCanvas.renderAll();

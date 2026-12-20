@@ -6,7 +6,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Canvas, FabricImage, Point, Shadow, Textbox } from 'fabric';
+import { ActiveSelection, Canvas, FabricImage, Point, Shadow, Textbox, util } from 'fabric';
 import {
   ArrowRight,
   CheckCircle2,
@@ -39,10 +39,24 @@ import type {
   DefaultFontPreference,
   DialogueItem,
   SerializedTextbox,
+  SpeechBubbleVariant,
   StitchSession,
   TextStyleState,
   WatermarkConfig,
 } from '../types';
+import { inpaintImageWithMask } from '../services/inpaintService';
+import { sampleCanvasColorHex } from '../utils/canvasInpaint';
+import {
+  type BubbleStyleState,
+  type ComicBubble,
+  createComicBubbleObject,
+  createHydratedComicBubble,
+  getBubbleBodyCenterWorld,
+  getBubbleTailTipWorld,
+  isComicBubble,
+  serializeComicBubble,
+  worldPointToBubbleLocal,
+} from '../utils/speechBubbles';
 import {
   type ComicTextbox,
   createHydratedComicTextbox,
@@ -50,6 +64,7 @@ import {
   serializeComicTextbox,
 } from '../utils/textboxCoords';
 import { getActiveWatermarkSrc } from '../utils/watermark';
+import { CanvasImageToolsBar, type CanvasToolMode } from './CanvasImageToolsBar';
 import { ImageStitchOverlay } from './ImageStitchOverlay';
 import { TextFormattingToolbar } from './TextFormattingToolbar';
 
@@ -141,11 +156,37 @@ function applyTextboxVisualDefaults(tb: ComicTextbox) {
   });
 }
 
-function serializeTextbox(o: ComicTextbox, pageW: number, pageH: number): SerializedTextbox {
+type CanvasLayerObject = ComicTextbox | ComicBubble;
+
+function extractBubbleStyle(b: ComicBubble): BubbleStyleState {
+  return {
+    bubbleVariant: b.bubbleVariant || 'oval',
+    bubbleFill: b.bubbleFill || '#FFFFFF',
+    bubbleStroke: b.bubbleStroke || '#111111',
+    bubbleStrokeWidth: typeof b.bubbleStrokeWidth === 'number' ? b.bubbleStrokeWidth : 3,
+    tailEnabled: Boolean(b.tailEnabled),
+  };
+}
+
+function serializeCanvasObject(
+  o: CanvasLayerObject,
+  pageW: number,
+  pageH: number
+): SerializedTextbox {
+  if (isComicBubble(o)) {
+    return serializeComicBubble(o, pageW, pageH);
+  }
   return serializeComicTextbox(o, pageW, pageH);
 }
 
-function hydrateTextbox(data: SerializedTextbox, pageW: number, pageH: number): ComicTextbox {
+function hydrateCanvasObject(
+  data: SerializedTextbox,
+  pageW: number,
+  pageH: number
+): CanvasLayerObject {
+  if (data.objectKind === 'bubble') {
+    return createHydratedComicBubble(data, pageW, pageH);
+  }
   const tb = createHydratedComicTextbox(data, pageW, pageH);
   applyTextboxVisualDefaults(tb);
   return tb;
@@ -200,10 +241,30 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
     const panPointerIdRef = useRef<number | null>(null);
     const panLastClientRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
     const isHydratingPageRef = useRef(false);
+    const skipNextAutoFitRef = useRef(false);
 
-    // Undo / Redo per page
+    // Undo / Redo per page (layers: textboxes & bubbles)
     const historyRef = useRef<SerializedTextbox[][]>([[]]);
     const historyIndexRef = useRef<number>(0);
+
+    // Image edit undo stack per page (for brush erase & inpaint)
+    const imageUndoStackRef = useRef<Array<{ dataUrl: string; width: number; height: number }>>([]);
+
+    // Paired bubble drag tracking & tail handle drag state
+    const bubbleLastCenterRef = useRef<{ bubbleId: string; x: number; y: number } | null>(null);
+    const isDraggingTailRef = useRef(false);
+
+    // Interactive image-editing tool refs (overlay canvas, full-res work image, full-res inpaint mask)
+    const toolOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
+    const workImageCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const workImageLoadedUrlRef = useRef<string | null>(null);
+    const inpaintMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const isDrawingToolRef = useRef(false);
+    const activeDrawPointerIdRef = useRef<number | null>(null);
+    const lastImagePointRef = useRef<{ x: number; y: number } | null>(null);
+    const lassoPointsRef = useRef<Array<{ x: number; y: number }>>([]);
+    const hoverScreenPosRef = useRef<{ x: number; y: number } | null>(null);
+    const eyedropperHoverHexRef = useRef<string | null>(null);
 
     // Live refs for callbacks & default font pref
     const defaultFontPrefRef = useRef(defaultFontPref);
@@ -218,6 +279,12 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
     onCanvasTextEditedRef.current = onCanvasTextEdited;
     const onDialoguePresenceChangeRef = useRef(onDialoguePresenceChange);
     onDialoguePresenceChangeRef.current = onDialoguePresenceChange;
+    const onLoadColorImageRef = useRef(onLoadColorImage);
+    onLoadColorImageRef.current = onLoadColorImage;
+    const pageColorImageUrlRef = useRef(page.colorImageUrl);
+    pageColorImageUrlRef.current = page.colorImageUrl;
+    const pageColorFileNameRef = useRef(page.colorFileName);
+    pageColorFileNameRef.current = page.colorFileName;
 
     const [zoomPct, setZoomPct] = useState(100);
     const [viewportRect, setViewportRect] = useState<{
@@ -229,6 +296,27 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
     const [hasSelection, setHasSelection] = useState(false);
     const [activeStyle, setActiveStyle] = useState<TextStyleState>(defaultFontPref);
+    const [selectedBubbleStyle, setSelectedBubbleStyle] = useState<BubbleStyleState | null>(null);
+    const [tailHandlePos, setTailHandlePos] = useState<{ x: number; y: number } | null>(null);
+
+    // Interactive image tools state
+    const [toolMode, setToolMode] = useState<CanvasToolMode>('select');
+    const toolModeRef = useRef<CanvasToolMode>('select');
+    toolModeRef.current = toolMode;
+    const [eraseBrushSize, setEraseBrushSize] = useState(26);
+    const eraseBrushSizeRef = useRef(26);
+    eraseBrushSizeRef.current = eraseBrushSize;
+    const [eraseBrushColor, setEraseBrushColor] = useState('#FFFFFF');
+    const eraseBrushColorRef = useRef('#FFFFFF');
+    eraseBrushColorRef.current = eraseBrushColor;
+    const [inpaintBrushSize, setInpaintBrushSize] = useState(38);
+    const inpaintBrushSizeRef = useRef(38);
+    inpaintBrushSizeRef.current = inpaintBrushSize;
+    const [hasInpaintMask, setHasInpaintMask] = useState(false);
+    const [isInpainting, setIsInpainting] = useState(false);
+    const [inpaintError, setInpaintError] = useState<string | null>(null);
+    const [imageUndoCount, setImageUndoCount] = useState(0);
+
     const [panMode, setPanMode] = useState(false);
     const [isSpaceHeld, setIsSpaceHeld] = useState(false);
     const [isActivelyPanning, setIsActivelyPanning] = useState(false);
@@ -256,6 +344,134 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       }, 2600);
     }, []);
 
+    const syncTailHandleOverlay = useCallback(() => {
+      const canvas = fabricRef.current;
+      const active = canvas?.getActiveObject();
+      if (
+        !canvas ||
+        !active ||
+        !isComicBubble(active) ||
+        !active.tailEnabled ||
+        toolModeRef.current !== 'select' ||
+        panModeRef.current
+      ) {
+        setTailHandlePos(null);
+        return;
+      }
+      const vpt = canvas.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const worldTip = getBubbleTailTipWorld(active);
+      const screenTip = util.transformPoint(worldTip, vpt);
+      setTailHandlePos({ x: screenTip.x, y: screenTip.y });
+    }, []);
+
+    const redrawToolOverlay = useCallback(() => {
+      const overlayEl = toolOverlayCanvasRef.current;
+      const container = containerRef.current;
+      const canvas = fabricRef.current;
+      if (!overlayEl || !container || !canvas) return;
+
+      const cw = container.clientWidth;
+      const ch = container.clientHeight;
+      if (cw <= 0 || ch <= 0) return;
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.round(cw * dpr);
+      const targetH = Math.round(ch * dpr);
+      if (overlayEl.width !== targetW || overlayEl.height !== targetH) {
+        overlayEl.width = targetW;
+        overlayEl.height = targetH;
+      }
+
+      const ctx = overlayEl.getContext('2d');
+      if (!ctx) return;
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cw, ch);
+
+      const mode = toolModeRef.current;
+      if (mode === 'select') return;
+
+      const vpt = canvas.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const zoom = vpt[0] || 1;
+
+      ctx.save();
+      ctx.transform(vpt[0], vpt[1], vpt[2], vpt[3], vpt[4], vpt[5]);
+
+      // Live stroke preview during active erase-brush drag
+      if (mode === 'erase-brush' && isDrawingToolRef.current && workImageCanvasRef.current) {
+        ctx.drawImage(workImageCanvasRef.current, 0, 0);
+      }
+
+      // Translucent pink mask overlay for inpaint tools
+      if (
+        (mode === 'inpaint-brush' || mode === 'inpaint-lasso') &&
+        inpaintMaskCanvasRef.current
+      ) {
+        ctx.save();
+        ctx.globalAlpha = 0.48;
+        ctx.drawImage(inpaintMaskCanvasRef.current, 0, 0);
+        ctx.restore();
+      }
+
+      // Live freehand lasso polygon while dragging
+      if (mode === 'inpaint-lasso' && lassoPointsRef.current.length > 1) {
+        const pts = lassoPointsRef.current;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i].x, pts[i].y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(236, 72, 153, 0.28)';
+        ctx.fill();
+        ctx.lineWidth = Math.max(1.5, 2 / zoom);
+        ctx.strokeStyle = '#F472B6';
+        ctx.setLineDash([6 / zoom, 4 / zoom]);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.restore();
+
+      // Screen-space cursor preview (brush circle or eyedropper swatch)
+      const hover = hoverScreenPosRef.current;
+      if (hover && !panModeRef.current && !spaceHeldRef.current) {
+        if (mode === 'erase-brush' || mode === 'inpaint-brush') {
+          const brushImgSize =
+            mode === 'erase-brush' ? eraseBrushSizeRef.current : inpaintBrushSizeRef.current;
+          const radius = Math.max(3, (brushImgSize * zoom) / 2);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(hover.x, hover.y, radius, 0, Math.PI * 2);
+          ctx.fillStyle =
+            mode === 'erase-brush' ? 'rgba(255,255,255,0.18)' : 'rgba(236,72,153,0.22)';
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = mode === 'erase-brush' ? '#F59E0B' : '#F472B6';
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(hover.x, hover.y, Math.max(1.5, radius - 1), 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.restore();
+        } else if (mode === 'eyedropper') {
+          const sampled = eyedropperHoverHexRef.current || eraseBrushColorRef.current;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(hover.x, hover.y, 12, 0, Math.PI * 2);
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = sampled;
+          ctx.stroke();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }, []);
+
     const updateViewportOverlayRect = useCallback(() => {
       const canvas = fabricRef.current;
       if (!canvas) return;
@@ -269,13 +485,17 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         height: ph * zoom,
       });
       setZoomPct(Math.round(zoom * 100));
-    }, []);
+      syncTailHandleOverlay();
+      redrawToolOverlay();
+    }, [redrawToolOverlay, syncTailHandleOverlay]);
 
     const getSerializedFromCanvas = useCallback((): SerializedTextbox[] | null => {
       const canvas = fabricRef.current;
       if (!canvas || isHydratingPageRef.current) return null;
       const { width: pw, height: ph } = pageSizeRef.current;
-      return (canvas.getObjects() as ComicTextbox[]).map((o) => serializeTextbox(o, pw, ph));
+      return (canvas.getObjects() as CanvasLayerObject[]).map((o) =>
+        serializeCanvasObject(o, pw, ph)
+      );
     }, []);
 
     const notifyObjectsAndPresence = useCallback(
@@ -320,17 +540,19 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
         const { width: pw, height: ph } = pageSizeRef.current;
         for (const data of items) {
-          const tb = hydrateTextbox(data, pw, ph);
-          if (panModeRef.current) {
-            tb.selectable = false;
-            tb.evented = false;
+          const obj = hydrateCanvasObject(data, pw, ph);
+          if (panModeRef.current || toolModeRef.current !== 'select') {
+            obj.selectable = false;
+            obj.evented = false;
           }
-          canvas.add(tb);
+          canvas.add(obj);
         }
 
         canvas.discardActiveObject();
         canvas.requestRenderAll();
         setHasSelection(false);
+        setSelectedBubbleStyle(null);
+        setTailHandlePos(null);
         setLayerCount(items.length);
         onSelectDialogueFromCanvasRef.current(null);
 
@@ -435,13 +657,32 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
       const handleSelection = () => {
         const active = canvas.getActiveObject();
+        bubbleLastCenterRef.current = null;
         if (active && active instanceof Textbox) {
           const tb = active as ComicTextbox;
           setHasSelection(true);
+          setSelectedBubbleStyle(null);
+          setTailHandlePos(null);
           setActiveStyle(extractStyleFromTextbox(tb));
           onSelectDialogueFromCanvasRef.current(tb.dialogueId ?? null);
+        } else if (active && isComicBubble(active)) {
+          setHasSelection(false);
+          setSelectedBubbleStyle(extractBubbleStyle(active));
+          const paired = canvas
+            .getObjects()
+            .find(
+              (o): o is ComicTextbox =>
+                o instanceof Textbox && (o as ComicTextbox).bubbleId === active.bubbleId
+            );
+          if (paired) {
+            setActiveStyle(extractStyleFromTextbox(paired));
+          }
+          onSelectDialogueFromCanvasRef.current(null);
+          syncTailHandleOverlay();
         } else {
           setHasSelection(false);
+          setSelectedBubbleStyle(null);
+          setTailHandlePos(null);
           onSelectDialogueFromCanvasRef.current(null);
         }
       };
@@ -449,11 +690,124 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       canvas.on('selection:created', handleSelection);
       canvas.on('selection:updated', handleSelection);
       canvas.on('selection:cleared', () => {
+        bubbleLastCenterRef.current = null;
         setHasSelection(false);
+        setSelectedBubbleStyle(null);
+        setTailHandlePos(null);
         onSelectDialogueFromCanvasRef.current(null);
       });
 
+      canvas.on('object:moving', (e) => {
+        const target = e.target;
+        if (target && isComicBubble(target)) {
+          const curCenter = getBubbleBodyCenterWorld(target);
+          const prev = bubbleLastCenterRef.current;
+          if (prev && prev.bubbleId === target.bubbleId) {
+            const dx = curCenter.x - prev.x;
+            const dy = curCenter.y - prev.y;
+            if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
+              for (const obj of canvas.getObjects()) {
+                if (obj instanceof Textbox && (obj as ComicTextbox).bubbleId === target.bubbleId) {
+                  obj.set({
+                    left: (obj.left || 0) + dx,
+                    top: (obj.top || 0) + dy,
+                  });
+                  obj.setCoords();
+                }
+              }
+            }
+          }
+          bubbleLastCenterRef.current = {
+            bubbleId: target.bubbleId,
+            x: curCenter.x,
+            y: curCenter.y,
+          };
+          syncTailHandleOverlay();
+        }
+      });
+
+      canvas.on('object:scaling', (e) => {
+        if (e.target && isComicBubble(e.target)) {
+          syncTailHandleOverlay();
+        }
+      });
+
+      canvas.on('object:rotating', (e) => {
+        if (e.target && isComicBubble(e.target)) {
+          syncTailHandleOverlay();
+        }
+      });
+
+      canvas.on('mouse:up', () => {
+        bubbleLastCenterRef.current = null;
+      });
+
+      // Double-click any speech bubble to immediately edit (or create) its paired text inline!
+      canvas.on('mouse:dblclick', (opt) => {
+        if (toolModeRef.current !== 'select' || panModeRef.current) return;
+        const target = opt.target;
+        if (!target || !isComicBubble(target)) return;
+
+        let paired = canvas
+          .getObjects()
+          .find(
+            (o): o is ComicTextbox =>
+              o instanceof Textbox && (o as ComicTextbox).bubbleId === target.bubbleId
+          );
+
+        if (!paired) {
+          const bodyCenter = getBubbleBodyCenterWorld(target);
+          const pref = defaultFontPrefRef.current;
+          const initialText = pref.uppercase
+            ? 'Nhập lời thoại...'.toLocaleUpperCase('vi-VN')
+            : 'Nhập lời thoại...';
+
+          paired = new Textbox(initialText, {
+            left: bodyCenter.x,
+            top: bodyCenter.y,
+            width: Math.max(90, Math.round(target.bubbleWidth * 0.72)),
+            originX: 'center',
+            originY: 'center',
+            fontFamily: pref.fontFamily,
+            fontSize: pref.hasUserCustomized
+              ? pref.fontSize
+              : Math.max(16, Math.round(pageSizeRef.current.width * 0.023)),
+            lineHeight: pref.lineHeight,
+            charSpacing: pref.charSpacing,
+            fontWeight: pref.fontWeight,
+            fontStyle: pref.fontStyle,
+            textAlign: 'center',
+            fill: pref.fill,
+            stroke: pref.strokeEnabled ? pref.strokeColor : null,
+            strokeWidth: pref.strokeEnabled ? pref.strokeWidth : 0,
+            shadow: pref.shadowEnabled
+              ? new Shadow({ color: 'rgba(0,0,0,0.75)', blur: 8, offsetX: 2, offsetY: 3 })
+              : null,
+          }) as ComicTextbox;
+
+          paired.objectKind = 'textbox';
+          paired.bubbleId = target.bubbleId;
+          paired.rawText = 'Nhập lời thoại...';
+          paired.isUppercase = pref.uppercase;
+          paired.strokeEnabledFlag = pref.strokeEnabled;
+          paired.savedStrokeColor = pref.strokeColor;
+          paired.savedStrokeWidth = pref.strokeWidth;
+          applyTextboxVisualDefaults(paired);
+          canvas.add(paired);
+        }
+
+        canvas.setActiveObject(paired);
+        setHasSelection(true);
+        setSelectedBubbleStyle(null);
+        setTailHandlePos(null);
+        setActiveStyle(extractStyleFromTextbox(paired));
+        paired.enterEditing();
+        paired.selectAll();
+        canvas.requestRenderAll();
+      });
+
       canvas.on('object:modified', (e) => {
+        bubbleLastCenterRef.current = null;
         const target = e.target;
         if (target && target instanceof Textbox) {
           const tb = target as ComicTextbox;
@@ -476,6 +830,39 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
             canvas.requestRenderAll();
             setActiveStyle(extractStyleFromTextbox(tb));
           }
+        } else if (target && isComicBubble(target)) {
+          const sx = Math.abs(target.scaleX ?? 1) || 1;
+          const sy = Math.abs(target.scaleY ?? 1) || 1;
+          if (Math.abs(sx - 1) > 0.005 || Math.abs(sy - 1) > 0.005) {
+            const bodyCenter = getBubbleBodyCenterWorld(target);
+            const objects = canvas.getObjects();
+            const zIndex = objects.indexOf(target);
+            const rebuilt = createComicBubbleObject({
+              bubbleId: target.bubbleId,
+              variant: target.bubbleVariant,
+              bodyCenterX: bodyCenter.x,
+              bodyCenterY: bodyCenter.y,
+              width: Math.max(64, Math.round(target.bubbleWidth * sx)),
+              height: Math.max(46, Math.round(target.bubbleHeight * sy)),
+              angle: target.angle || 0,
+              fill: target.bubbleFill,
+              stroke: target.bubbleStroke,
+              strokeWidth: target.bubbleStrokeWidth,
+              tailEnabled: target.tailEnabled,
+              tailTipX: target.tailTipX * sx,
+              tailTipY: target.tailTipY * sy,
+            });
+            canvas.remove(target);
+            if (zIndex >= 0) {
+              canvas.insertAt(zIndex, rebuilt);
+            } else {
+              canvas.add(rebuilt);
+            }
+            canvas.setActiveObject(rebuilt);
+            canvas.requestRenderAll();
+            setSelectedBubbleStyle(extractBubbleStyle(rebuilt));
+          }
+          syncTailHandleOverlay();
         }
         notifyObjectsAndPresence(true);
       });
@@ -539,7 +926,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         canvas.dispose();
         fabricRef.current = null;
       };
-    }, [notifyObjectsAndPresence, updateViewportOverlayRect]);
+    }, [notifyObjectsAndPresence, syncTailHandleOverlay, updateViewportOverlayRect]);
 
     // Capture-phase Pan Handler on Canvas Container:
     // Works reliably for Space+Left-Drag, Middle-Drag, Right-Drag, and ✋ Kéo/Zoom Nền Left-Drag
@@ -652,7 +1039,21 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         canvas.backgroundImage = undefined;
         canvas.renderAll();
         setHasSelection(false);
+        setSelectedBubbleStyle(null);
+        setTailHandlePos(null);
         setLayerCount(0);
+        // Reset per-page image edit undo stack & mask state on page switch
+        imageUndoStackRef.current = [];
+        setImageUndoCount(0);
+        inpaintMaskCanvasRef.current = null;
+        workImageCanvasRef.current = null;
+        workImageLoadedUrlRef.current = null;
+        setHasInpaintMask(false);
+        setInpaintError(null);
+      } else {
+        // In-place image update (brush erase, inpaint, image undo): invalidate cached work canvas
+        workImageCanvasRef.current = null;
+        workImageLoadedUrlRef.current = null;
       }
 
       void (async () => {
@@ -681,6 +1082,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
                 scaleY: 1,
                 selectable: false,
                 evented: false,
+                objectCaching: false,
               });
               bgImg.setCoords();
 
@@ -702,27 +1104,29 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
           const { width: pw, height: ph } = pageSizeRef.current;
 
-          // 3. ONLY AFTER background image has fully loaded & natural size is locked, hydrate textboxes
+          // 3. ONLY AFTER background image has fully loaded & natural size is locked, hydrate layers
           if (isPageSwitch) {
             const existing = [...canvas.getObjects()];
             existing.forEach((o) => canvas.remove(o));
 
             const objects = pageCanvasObjectsRef.current || [];
             for (const data of objects) {
-              const tb = hydrateTextbox(data, pw, ph);
-              if (panModeRef.current) {
-                tb.selectable = false;
-                tb.evented = false;
+              const obj = hydrateCanvasObject(data, pw, ph);
+              if (panModeRef.current || toolModeRef.current !== 'select') {
+                obj.selectable = false;
+                obj.evented = false;
               }
-              canvas.add(tb);
+              canvas.add(obj);
             }
 
             canvas.discardActiveObject();
             setHasSelection(false);
+            setSelectedBubbleStyle(null);
+            setTailHandlePos(null);
             setLayerCount(objects.length);
 
-            const normalizedSnap = (canvas.getObjects() as ComicTextbox[]).map((o) =>
-              serializeTextbox(o, pw, ph)
+            const normalizedSnap = (canvas.getObjects() as CanvasLayerObject[]).map((o) =>
+              serializeCanvasObject(o, pw, ph)
             );
             historyRef.current = [normalizedSnap];
             historyIndexRef.current = 0;
@@ -732,36 +1136,44 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
             (prevSize.width !== pw || prevSize.height !== ph) &&
             canvas.getObjects().length > 0
           ) {
-            // Color image loaded/replaced on same page: re-project existing textboxes strictly via %
-            const reprojected = (canvas.getObjects() as ComicTextbox[]).map((o) =>
-              serializeTextbox(o, prevSize.width, prevSize.height)
+            // Color image replaced with different dimensions on same page: re-project layers strictly via %
+            const reprojected = (canvas.getObjects() as CanvasLayerObject[]).map((o) =>
+              serializeCanvasObject(o, prevSize.width, prevSize.height)
             );
             const existing = [...canvas.getObjects()];
             existing.forEach((o) => canvas.remove(o));
             for (const data of reprojected) {
-              const tb = hydrateTextbox(data, pw, ph);
-              if (panModeRef.current) {
-                tb.selectable = false;
-                tb.evented = false;
+              const obj = hydrateCanvasObject(data, pw, ph);
+              if (panModeRef.current || toolModeRef.current !== 'select') {
+                obj.selectable = false;
+                obj.evented = false;
               }
-              canvas.add(tb);
+              canvas.add(obj);
             }
           }
 
-          // 4. Mark page loaded & auto-reset Zoom + Pan strictly to centered Fit
+          // 4. Mark page loaded; preserve zoom/pan on in-place brush/inpaint commits, auto-fit on page switch
           loadedPageKeyRef.current = pageKey;
           isHydratingPageRef.current = false;
 
-          fitCanvasToViewport();
-          rafFitId = window.requestAnimationFrame(() => {
-            if (runId === hydrationRunIdRef.current) {
-              fitCanvasToViewport();
-            }
-          });
+          if (!isPageSwitch && skipNextAutoFitRef.current) {
+            skipNextAutoFitRef.current = false;
+            canvas.requestRenderAll();
+            updateViewportOverlayRect();
+          } else {
+            skipNextAutoFitRef.current = false;
+            fitCanvasToViewport();
+            rafFitId = window.requestAnimationFrame(() => {
+              if (runId === hydrationRunIdRef.current) {
+                fitCanvasToViewport();
+              }
+            });
+          }
         } catch (err) {
           console.error('Failed to hydrate color page canvas:', err);
           if (runId === hydrationRunIdRef.current) {
             isHydratingPageRef.current = false;
+            skipNextAutoFitRef.current = false;
             fitCanvasToViewport();
           }
         }
@@ -772,26 +1184,42 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           window.cancelAnimationFrame(rafFitId);
         }
       };
-    }, [page.id, page.colorImageUrl, fitCanvasToViewport]);
+    }, [page.id, page.colorImageUrl, fitCanvasToViewport, updateViewportOverlayRect]);
+
+    const applyCanvasInteractivity = useCallback((nextPan: boolean, nextTool: CanvasToolMode) => {
+      const canvas = fabricRef.current;
+      if (!canvas) return;
+      const lockLayers = nextPan || nextTool !== 'select';
+      if (lockLayers) {
+        const active = canvas.getActiveObject();
+        if (active && active instanceof Textbox && active.isEditing) {
+          active.exitEditing();
+        }
+        canvas.discardActiveObject();
+        setHasSelection(false);
+        setSelectedBubbleStyle(null);
+        setTailHandlePos(null);
+      }
+      canvas.selection = !lockLayers;
+      canvas.skipTargetFind = lockLayers;
+      canvas.defaultCursor = nextPan ? 'grab' : 'default';
+      canvas.forEachObject((obj) => {
+        obj.selectable = !lockLayers;
+        obj.evented = !lockLayers;
+      });
+      canvas.requestRenderAll();
+    }, []);
 
     // Toggle ✋ Kéo/Zoom Nền (Hand Tool Pan Mode vs Typesetting Select Mode)
     const togglePanMode = () => {
       const next = !panMode;
       setPanMode(next);
       panModeRef.current = next;
-      const canvas = fabricRef.current;
-      if (canvas) {
-        if (next) canvas.discardActiveObject();
-        canvas.selection = !next;
-        canvas.skipTargetFind = next;
-        canvas.defaultCursor = next ? 'grab' : 'default';
-        canvas.forEachObject((obj) => {
-          obj.selectable = !next;
-          obj.evented = !next;
-        });
-        canvas.requestRenderAll();
-        if (next) setHasSelection(false);
+      applyCanvasInteractivity(next, toolModeRef.current);
+      if (!next) {
+        syncTailHandleOverlay();
       }
+      redrawToolOverlay();
     };
 
     // Keyboard shortcuts (Space pan, Undo, Redo, Delete, Duplicate, Arrow nudge)
@@ -802,8 +1230,10 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         const isTypingInDom =
           activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
         const canvas = fabricRef.current;
-        const activeObj = canvas?.getActiveObject() as ComicTextbox | undefined;
-        const isEditingCanvasText = Boolean(activeObj && activeObj.isEditing);
+        const activeObj = canvas?.getActiveObject();
+        const isEditingCanvasText = Boolean(
+          activeObj && activeObj instanceof Textbox && activeObj.isEditing
+        );
 
         if (e.code === 'Space' && !isTypingInDom && !isEditingCanvasText) {
           e.preventDefault();
@@ -815,6 +1245,15 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
               canvas.skipTargetFind = true;
             }
           }
+          return;
+        }
+
+        if (e.key === 'Escape' && toolModeRef.current !== 'select') {
+          e.preventDefault();
+          setToolMode('select');
+          toolModeRef.current = 'select';
+          applyCanvasInteractivity(panModeRef.current, 'select');
+          redrawToolOverlay();
           return;
         }
 
@@ -840,10 +1279,18 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
         if (e.key === 'Delete' || e.key === 'Backspace') {
           e.preventDefault();
-          canvas.remove(activeObj);
-          canvas.discardActiveObject();
+          if (activeObj instanceof ActiveSelection) {
+            const members = activeObj.getObjects();
+            canvas.discardActiveObject();
+            members.forEach((m) => canvas.remove(m));
+          } else {
+            canvas.remove(activeObj);
+            canvas.discardActiveObject();
+          }
           canvas.requestRenderAll();
           setHasSelection(false);
+          setSelectedBubbleStyle(null);
+          setTailHandlePos(null);
           onSelectDialogueFromCanvasRef.current(null);
           notifyObjectsAndPresence(true);
           return;
@@ -856,28 +1303,32 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         }
 
         const step = e.shiftKey ? 10 : 1;
-        if (e.key === 'ArrowLeft') {
+        let dx = 0;
+        let dy = 0;
+        if (e.key === 'ArrowLeft') dx = -step;
+        else if (e.key === 'ArrowRight') dx = step;
+        else if (e.key === 'ArrowUp') dy = -step;
+        else if (e.key === 'ArrowDown') dy = step;
+
+        if (dx !== 0 || dy !== 0) {
           e.preventDefault();
-          activeObj.set('left', (activeObj.left || 0) - step);
+          activeObj.set({
+            left: (activeObj.left || 0) + dx,
+            top: (activeObj.top || 0) + dy,
+          });
           activeObj.setCoords();
-          canvas.requestRenderAll();
-          notifyObjectsAndPresence(false);
-        } else if (e.key === 'ArrowRight') {
-          e.preventDefault();
-          activeObj.set('left', (activeObj.left || 0) + step);
-          activeObj.setCoords();
-          canvas.requestRenderAll();
-          notifyObjectsAndPresence(false);
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          activeObj.set('top', (activeObj.top || 0) - step);
-          activeObj.setCoords();
-          canvas.requestRenderAll();
-          notifyObjectsAndPresence(false);
-        } else if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          activeObj.set('top', (activeObj.top || 0) + step);
-          activeObj.setCoords();
+          if (isComicBubble(activeObj)) {
+            for (const obj of canvas.getObjects()) {
+              if (obj instanceof Textbox && (obj as ComicTextbox).bubbleId === activeObj.bubbleId) {
+                obj.set({
+                  left: (obj.left || 0) + dx,
+                  top: (obj.top || 0) + dy,
+                });
+                obj.setCoords();
+              }
+            }
+            syncTailHandleOverlay();
+          }
           canvas.requestRenderAll();
           notifyObjectsAndPresence(false);
         }
@@ -890,8 +1341,9 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           const canvas = fabricRef.current;
           if (canvas) {
             canvas.defaultCursor = panModeRef.current ? 'grab' : 'default';
-            canvas.skipTargetFind = panModeRef.current;
+            canvas.skipTargetFind = panModeRef.current || toolModeRef.current !== 'select';
           }
+          redrawToolOverlay();
         }
       };
 
@@ -909,7 +1361,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         window.removeEventListener('blur', handleWindowBlur);
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [handleRedo, handleUndo, notifyObjectsAndPresence]);
+    }, [applyCanvasInteractivity, handleRedo, handleUndo, notifyObjectsAndPresence, redrawToolOverlay, syncTailHandleOverlay]);
 
     const handleColorImageFile = async (file: File | undefined) => {
       if (!file || !file.type.startsWith('image/')) return;
@@ -1028,8 +1480,16 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       const canvas = fabricRef.current;
       if (!canvas) return;
       if (panModeRef.current) {
-        togglePanMode();
+        setPanMode(false);
+        panModeRef.current = false;
       }
+      if (toolModeRef.current !== 'select') {
+        setToolMode('select');
+        toolModeRef.current = 'select';
+      }
+      applyCanvasInteractivity(false, 'select');
+      redrawToolOverlay();
+
       const { width: pw, height: ph } = pageSizeRef.current;
       const pref = defaultFontPrefRef.current;
       const initialText = pref.uppercase
@@ -1059,6 +1519,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           : null,
       }) as ComicTextbox;
 
+      tb.objectKind = 'textbox';
       tb.rawText = 'Nhập lời thoại...';
       tb.isUppercase = pref.uppercase;
       tb.strokeEnabledFlag = pref.strokeEnabled;
@@ -1070,14 +1531,283 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       canvas.setActiveObject(tb);
       canvas.requestRenderAll();
       setHasSelection(true);
+      setSelectedBubbleStyle(null);
+      setTailHandlePos(null);
       setActiveStyle(extractStyleFromTextbox(tb));
+      notifyObjectsAndPresence(true);
+    };
+
+    const handleAddSpeechBubble = (variant: SpeechBubbleVariant) => {
+      const canvas = fabricRef.current;
+      if (!canvas) return;
+      if (panModeRef.current) {
+        setPanMode(false);
+        panModeRef.current = false;
+      }
+      if (toolModeRef.current !== 'select') {
+        setToolMode('select');
+        toolModeRef.current = 'select';
+      }
+      applyCanvasInteractivity(false, 'select');
+      redrawToolOverlay();
+
+      const { width: pw, height: ph } = pageSizeRef.current;
+      // Place bubble right in the center of the user's current visible viewport
+      const vpt = canvas.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const inv = util.invertTransform(vpt);
+      const viewCenterWorld = util.transformPoint(
+        new Point(canvas.getWidth() / 2, canvas.getHeight() / 2),
+        inv
+      );
+      const bubbleW = Math.max(150, Math.min(340, Math.round(pw * 0.28)));
+      const bubbleH = Math.max(100, Math.min(230, Math.round(bubbleW * 0.64)));
+      const marginX = Math.min(pw * 0.45, bubbleW * 0.55);
+      const marginY = Math.min(ph * 0.45, bubbleH * 0.55);
+      const cx = Math.max(marginX, Math.min(pw - marginX, viewCenterWorld.x));
+      const cy = Math.max(marginY, Math.min(ph - marginY, viewCenterWorld.y));
+
+      const bubble = createComicBubbleObject({
+        variant,
+        bodyCenterX: cx,
+        bodyCenterY: cy,
+        width: bubbleW,
+        height: bubbleH,
+        fill: '#FFFFFF',
+        stroke: '#111111',
+        strokeWidth: Math.max(2.5, Math.min(5, Math.round(pw * 0.003))),
+        tailEnabled: variant !== 'narration',
+        tailTipX: -bubbleW * 0.16,
+        tailTipY: bubbleH * 0.9,
+      });
+
+      // Keep speech bubbles stacked behind textboxes so dialogue text is always visible & clickable on top
+      const objs = canvas.getObjects();
+      const firstTextboxIdx = objs.findIndex((o) => o instanceof Textbox);
+      if (firstTextboxIdx >= 0) {
+        canvas.insertAt(firstTextboxIdx, bubble);
+      } else {
+        canvas.add(bubble);
+      }
+
+      // Create paired centered dialogue textbox inside the bubble
+      const pref = defaultFontPrefRef.current;
+      const defaultPrompt =
+        variant === 'narration' ? 'Lời dẫn truyện...' : 'Nhập lời thoại...';
+      const initialText = pref.uppercase
+        ? defaultPrompt.toLocaleUpperCase('vi-VN')
+        : defaultPrompt;
+      const tb = new Textbox(initialText, {
+        left: cx,
+        top: cy,
+        width: Math.max(100, Math.round(bubbleW * 0.72)),
+        originX: 'center',
+        originY: 'center',
+        fontFamily: pref.fontFamily,
+        fontSize: pref.hasUserCustomized
+          ? pref.fontSize
+          : Math.max(16, Math.round(pw * 0.023)),
+        lineHeight: pref.lineHeight,
+        charSpacing: pref.charSpacing,
+        fontWeight: pref.fontWeight,
+        fontStyle: pref.fontStyle,
+        textAlign: 'center',
+        fill: '#111111',
+        stroke: null,
+        strokeWidth: 0,
+        shadow: null,
+      }) as ComicTextbox;
+
+      tb.objectKind = 'textbox';
+      tb.bubbleId = bubble.bubbleId;
+      tb.rawText = defaultPrompt;
+      tb.isUppercase = pref.uppercase;
+      tb.strokeEnabledFlag = false;
+      tb.savedStrokeColor = '#FFFFFF';
+      tb.savedStrokeWidth = 3;
+      applyTextboxVisualDefaults(tb);
+      canvas.add(tb);
+
+      canvas.setActiveObject(bubble);
+      canvas.requestRenderAll();
+      setHasSelection(false);
+      setSelectedBubbleStyle(extractBubbleStyle(bubble));
+      syncTailHandleOverlay();
+      notifyObjectsAndPresence(true);
+    };
+
+    const handleChangeBubbleStyle = (patch: Partial<BubbleStyleState>) => {
+      const canvas = fabricRef.current;
+      const active = canvas?.getActiveObject();
+      if (!canvas || !active || !isComicBubble(active)) return;
+
+      const bodyCenter = getBubbleBodyCenterWorld(active);
+      const zIndex = canvas.getObjects().indexOf(active);
+      const nextStyle: BubbleStyleState = {
+        ...extractBubbleStyle(active),
+        ...patch,
+      };
+
+      const rebuilt = createComicBubbleObject({
+        bubbleId: active.bubbleId,
+        variant: nextStyle.bubbleVariant,
+        bodyCenterX: bodyCenter.x,
+        bodyCenterY: bodyCenter.y,
+        width: active.bubbleWidth,
+        height: active.bubbleHeight,
+        angle: active.angle || 0,
+        fill: nextStyle.bubbleFill,
+        stroke: nextStyle.bubbleStroke,
+        strokeWidth: nextStyle.bubbleStrokeWidth,
+        tailEnabled: nextStyle.tailEnabled,
+        tailTipX: active.tailTipX,
+        tailTipY: active.tailTipY,
+      });
+
+      canvas.remove(active);
+      if (zIndex >= 0) {
+        canvas.insertAt(zIndex, rebuilt);
+      } else {
+        canvas.add(rebuilt);
+      }
+      canvas.setActiveObject(rebuilt);
+      canvas.requestRenderAll();
+      setSelectedBubbleStyle(extractBubbleStyle(rebuilt));
+      syncTailHandleOverlay();
+      notifyObjectsAndPresence(true);
+    };
+
+    const handleTailHandlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      isDraggingTailRef.current = true;
+    };
+
+    const handleTailHandlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isDraggingTailRef.current) return;
+      const canvas = fabricRef.current;
+      const container = containerRef.current;
+      const active = canvas?.getActiveObject();
+      if (!canvas || !container || !active || !isComicBubble(active)) return;
+
+      const rect = container.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const vpt = canvas.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const inv = util.invertTransform(vpt);
+      const worldPt = util.transformPoint(new Point(sx, sy), inv);
+      const localTip = worldPointToBubbleLocal(active, worldPt);
+
+      const maxReach = Math.max(active.bubbleWidth, active.bubbleHeight) * 2.4;
+      const dist = Math.hypot(localTip.x, localTip.y);
+      const clampedX = dist > maxReach ? (localTip.x / dist) * maxReach : localTip.x;
+      const clampedY = dist > maxReach ? (localTip.y / dist) * maxReach : localTip.y;
+
+      const bodyCenter = getBubbleBodyCenterWorld(active);
+      const zIndex = canvas.getObjects().indexOf(active);
+
+      const rebuilt = createComicBubbleObject({
+        bubbleId: active.bubbleId,
+        variant: active.bubbleVariant,
+        bodyCenterX: bodyCenter.x,
+        bodyCenterY: bodyCenter.y,
+        width: active.bubbleWidth,
+        height: active.bubbleHeight,
+        angle: active.angle || 0,
+        fill: active.bubbleFill,
+        stroke: active.bubbleStroke,
+        strokeWidth: active.bubbleStrokeWidth,
+        tailEnabled: true,
+        tailTipX: clampedX,
+        tailTipY: clampedY,
+      });
+
+      canvas.remove(active);
+      if (zIndex >= 0) {
+        canvas.insertAt(zIndex, rebuilt);
+      } else {
+        canvas.add(rebuilt);
+      }
+      canvas.setActiveObject(rebuilt);
+      canvas.requestRenderAll();
+      syncTailHandleOverlay();
+    };
+
+    const handleTailHandlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isDraggingTailRef.current) return;
+      isDraggingTailRef.current = false;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer already released
+      }
       notifyObjectsAndPresence(true);
     };
 
     const duplicateActiveObject = async () => {
       const canvas = fabricRef.current;
       const active = canvas?.getActiveObject();
-      if (!canvas || !active || !(active instanceof Textbox)) return;
+      if (!canvas || !active) return;
+
+      if (isComicBubble(active)) {
+        const bodyCenter = getBubbleBodyCenterWorld(active);
+        const newBubble = createComicBubbleObject({
+          variant: active.bubbleVariant,
+          bodyCenterX: bodyCenter.x + 28,
+          bodyCenterY: bodyCenter.y + 28,
+          width: active.bubbleWidth,
+          height: active.bubbleHeight,
+          angle: active.angle || 0,
+          fill: active.bubbleFill,
+          stroke: active.bubbleStroke,
+          strokeWidth: active.bubbleStrokeWidth,
+          tailEnabled: active.tailEnabled,
+          tailTipX: active.tailTipX,
+          tailTipY: active.tailTipY,
+        });
+
+        const firstTextboxIdx = canvas.getObjects().findIndex((o) => o instanceof Textbox);
+        if (firstTextboxIdx >= 0) {
+          canvas.insertAt(firstTextboxIdx, newBubble);
+        } else {
+          canvas.add(newBubble);
+        }
+
+        // Duplicate paired textbox if present
+        const paired = canvas
+          .getObjects()
+          .find(
+            (o): o is ComicTextbox =>
+              o instanceof Textbox && (o as ComicTextbox).bubbleId === active.bubbleId
+          );
+        if (paired) {
+          const clonedTb = (await paired.clone()) as ComicTextbox;
+          clonedTb.set({
+            left: (paired.left || 0) + 28,
+            top: (paired.top || 0) + 28,
+            originX: 'center',
+            originY: 'center',
+          });
+          clonedTb.objectKind = 'textbox';
+          clonedTb.bubbleId = newBubble.bubbleId;
+          clonedTb.rawText = paired.rawText;
+          clonedTb.isUppercase = paired.isUppercase;
+          clonedTb.strokeEnabledFlag = paired.strokeEnabledFlag;
+          clonedTb.savedStrokeColor = paired.savedStrokeColor;
+          clonedTb.savedStrokeWidth = paired.savedStrokeWidth;
+          applyTextboxVisualDefaults(clonedTb);
+          canvas.add(clonedTb);
+        }
+
+        canvas.setActiveObject(newBubble);
+        canvas.requestRenderAll();
+        setSelectedBubbleStyle(extractBubbleStyle(newBubble));
+        syncTailHandleOverlay();
+        notifyObjectsAndPresence(true);
+        return;
+      }
+
+      if (!(active instanceof Textbox)) return;
 
       const src = active as ComicTextbox;
       const cloned = (await src.clone()) as ComicTextbox;
@@ -1087,6 +1817,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         originX: 'center',
         originY: 'center',
       });
+      cloned.objectKind = 'textbox';
       cloned.dialogueId = src.dialogueId;
       cloned.rawText = src.rawText;
       cloned.isUppercase = src.isUppercase;
@@ -1121,8 +1852,24 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       const canvas = fabricRef.current;
       const active = canvas?.getActiveObject();
 
-      // If NO textbox is selected, directly update the saved default font/style preference
-      if (!canvas || !active || !(active instanceof Textbox)) {
+      // Resolve target textbox: either the active Textbox itself, or the paired Textbox of a selected ComicBubble
+      let tb: ComicTextbox | null = null;
+      if (canvas && active) {
+        if (active instanceof Textbox) {
+          tb = active as ComicTextbox;
+        } else if (isComicBubble(active)) {
+          tb =
+            canvas
+              .getObjects()
+              .find(
+                (o): o is ComicTextbox =>
+                  o instanceof Textbox && (o as ComicTextbox).bubbleId === active.bubbleId
+              ) || null;
+        }
+      }
+
+      // If NO textbox (or bubble with paired textbox) is selected, directly update the saved default font/style preference
+      if (!canvas || !tb) {
         const nextDefault: TextStyleState = { ...defaultFontPrefRef.current, ...patch };
         setActiveStyle(nextDefault);
         persistStyleAsDefault(nextDefault, false);
@@ -1132,9 +1879,9 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
         return;
       }
 
-      const tb = active as ComicTextbox;
       const centerBefore = tb.getCenterPoint();
-      const next: TextStyleState = { ...activeStyle, ...patch };
+      const baseStyle = extractStyleFromTextbox(tb);
+      const next: TextStyleState = { ...baseStyle, ...patch };
       setActiveStyle(next);
 
       if (patch.fontFamily !== undefined) tb.set('fontFamily', patch.fontFamily);
@@ -1222,12 +1969,400 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
       const canvas = fabricRef.current;
       const active = canvas?.getActiveObject();
       if (!canvas || !active) return;
-      canvas.remove(active);
-      canvas.discardActiveObject();
+      if (active instanceof ActiveSelection) {
+        const members = active.getObjects();
+        canvas.discardActiveObject();
+        members.forEach((m) => canvas.remove(m));
+      } else {
+        canvas.remove(active);
+        canvas.discardActiveObject();
+      }
       canvas.requestRenderAll();
       setHasSelection(false);
+      setSelectedBubbleStyle(null);
+      setTailHandlePos(null);
       onSelectDialogueFromCanvasRef.current(null);
       notifyObjectsAndPresence(true);
+    };
+
+    // === Direct Image Editing Tools (Brush Eraser, Eyedropper, Inpaint Mask & Lasso) ===
+
+    const ensureWorkImageCanvas = useCallback(async (): Promise<HTMLCanvasElement | null> => {
+      const srcUrl = pageColorImageUrlRef.current;
+      if (!srcUrl) return null;
+
+      if (workImageCanvasRef.current && workImageLoadedUrlRef.current === srcUrl) {
+        return workImageCanvasRef.current;
+      }
+
+      const htmlImg = await loadHtmlImageDecoded(srcUrl);
+      const w = htmlImg.naturalWidth || pageSizeRef.current.width;
+      const h = htmlImg.naturalHeight || pageSizeRef.current.height;
+      const offscreen = document.createElement('canvas');
+      offscreen.width = w;
+      offscreen.height = h;
+      const ctx = offscreen.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      ctx.drawImage(htmlImg, 0, 0, w, h);
+
+      workImageCanvasRef.current = offscreen;
+      workImageLoadedUrlRef.current = srcUrl;
+      return offscreen;
+    }, []);
+
+    const ensureInpaintMaskCanvas = useCallback((): HTMLCanvasElement => {
+      const { width: pw, height: ph } = pageSizeRef.current;
+      if (
+        inpaintMaskCanvasRef.current &&
+        inpaintMaskCanvasRef.current.width === pw &&
+        inpaintMaskCanvasRef.current.height === ph
+      ) {
+        return inpaintMaskCanvasRef.current;
+      }
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = Math.max(1, pw);
+      maskCanvas.height = Math.max(1, ph);
+      inpaintMaskCanvasRef.current = maskCanvas;
+      return maskCanvas;
+    }, []);
+
+    const handleChangeToolMode = useCallback(
+      (nextMode: CanvasToolMode) => {
+        setInpaintError(null);
+        setToolMode(nextMode);
+        toolModeRef.current = nextMode;
+
+        // Switching to a drawing/inpaint tool automatically leaves panMode so painting works immediately
+        if (nextMode !== 'select' && panModeRef.current) {
+          setPanMode(false);
+          panModeRef.current = false;
+        }
+
+        applyCanvasInteractivity(panModeRef.current, nextMode);
+
+        if (nextMode === 'erase-brush' || nextMode === 'eyedropper') {
+          void ensureWorkImageCanvas();
+        } else if (nextMode === 'inpaint-brush' || nextMode === 'inpaint-lasso') {
+          ensureInpaintMaskCanvas();
+        }
+
+        window.requestAnimationFrame(() => {
+          syncTailHandleOverlay();
+          redrawToolOverlay();
+        });
+      },
+      [applyCanvasInteractivity, ensureInpaintMaskCanvas, ensureWorkImageCanvas, redrawToolOverlay, syncTailHandleOverlay]
+    );
+
+    const pushImageUndoSnapshot = useCallback((prevUrl: string, width: number, height: number) => {
+      const next = [...imageUndoStackRef.current, { dataUrl: prevUrl, width, height }];
+      if (next.length > 12) next.shift();
+      imageUndoStackRef.current = next;
+      setImageUndoCount(next.length);
+    }, []);
+
+    const handleUndoImageEdit = useCallback(() => {
+      const stack = imageUndoStackRef.current;
+      if (stack.length === 0) return;
+      const prev = stack[stack.length - 1];
+      imageUndoStackRef.current = stack.slice(0, -1);
+      setImageUndoCount(imageUndoStackRef.current.length);
+
+      skipNextAutoFitRef.current = true;
+      workImageCanvasRef.current = null;
+      workImageLoadedUrlRef.current = null;
+      onLoadColorImageRef.current(
+        prev.dataUrl,
+        pageColorFileNameRef.current || 'edited.png',
+        prev.width,
+        prev.height
+      );
+    }, []);
+
+    const handleClearInpaintMask = useCallback(() => {
+      if (inpaintMaskCanvasRef.current) {
+        const ctx = inpaintMaskCanvasRef.current.getContext('2d');
+        ctx?.clearRect(
+          0,
+          0,
+          inpaintMaskCanvasRef.current.width,
+          inpaintMaskCanvasRef.current.height
+        );
+      }
+      lassoPointsRef.current = [];
+      setHasInpaintMask(false);
+      setInpaintError(null);
+      redrawToolOverlay();
+    }, [redrawToolOverlay]);
+
+    const handleRunInpaint = useCallback(async () => {
+      const currentUrl = pageColorImageUrlRef.current;
+      const maskCanvas = inpaintMaskCanvasRef.current;
+      if (!currentUrl || !maskCanvas || isInpainting) return;
+
+      setIsInpainting(true);
+      setInpaintError(null);
+      try {
+        const result = await inpaintImageWithMask({
+          imageDataUrl: currentUrl,
+          maskCanvas,
+        });
+
+        pushImageUndoSnapshot(
+          currentUrl,
+          pageSizeRef.current.width,
+          pageSizeRef.current.height
+        );
+
+        // Clear mask cleanly after successful inpaint
+        const mCtx = maskCanvas.getContext('2d');
+        mCtx?.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+        lassoPointsRef.current = [];
+        setHasInpaintMask(false);
+
+        skipNextAutoFitRef.current = true;
+        workImageCanvasRef.current = null;
+        workImageLoadedUrlRef.current = null;
+        onLoadColorImageRef.current(
+          result.resultDataUrl,
+          pageColorFileNameRef.current || 'inpainted.png',
+          pageSizeRef.current.width,
+          pageSizeRef.current.height
+        );
+        redrawToolOverlay();
+      } catch (err) {
+        setInpaintError(
+          err instanceof Error ? err.message : 'Không thể xử lý xóa bong bóng lúc này.'
+        );
+      } finally {
+        setIsInpainting(false);
+      }
+    }, [isInpainting, pushImageUndoSnapshot, redrawToolOverlay]);
+
+    const screenClientToImagePoint = useCallback((clientX: number, clientY: number) => {
+      const container = containerRef.current;
+      const canvas = fabricRef.current;
+      if (!container || !canvas) return null;
+      const rect = container.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const vpt = canvas.viewportTransform || [1, 0, 0, 1, 0, 0];
+      const inv = util.invertTransform(vpt);
+      const pt = util.transformPoint(new Point(sx, sy), inv);
+      return { screenX: sx, screenY: sy, imgX: pt.x, imgY: pt.y };
+    }, []);
+
+    const drawBrushSegment = (
+      ctx: CanvasRenderingContext2D,
+      from: { x: number; y: number },
+      to: { x: number; y: number },
+      size: number,
+      color: string
+    ) => {
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = size;
+      if (Math.hypot(to.x - from.x, to.y - from.y) < 0.5) {
+        ctx.beginPath();
+        ctx.arc(to.x, to.y, size / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    const handleOverlayPointerDown = async (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.button !== 0 || panModeRef.current || spaceHeldRef.current) return;
+      const mode = toolModeRef.current;
+      if (mode === 'select' || !pageColorImageUrlRef.current) return;
+
+      const coords = screenClientToImagePoint(e.clientX, e.clientY);
+      if (!coords) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (mode === 'eyedropper') {
+        const workCanvas = await ensureWorkImageCanvas();
+        if (!workCanvas) return;
+        const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        const sampledHex = sampleCanvasColorHex(
+          ctx,
+          coords.imgX,
+          coords.imgY,
+          workCanvas.width,
+          workCanvas.height
+        );
+        setEraseBrushColor(sampledHex);
+        eraseBrushColorRef.current = sampledHex;
+        setToolMode('erase-brush');
+        toolModeRef.current = 'erase-brush';
+        redrawToolOverlay();
+        return;
+      }
+
+      e.currentTarget.setPointerCapture(e.pointerId);
+      activeDrawPointerIdRef.current = e.pointerId;
+
+      if (mode === 'erase-brush') {
+        const workCanvas = await ensureWorkImageCanvas();
+        if (!workCanvas) return;
+        const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        isDrawingToolRef.current = true;
+        const pt = { x: coords.imgX, y: coords.imgY };
+        lastImagePointRef.current = pt;
+        drawBrushSegment(ctx, pt, pt, eraseBrushSizeRef.current, eraseBrushColorRef.current);
+        redrawToolOverlay();
+      } else if (mode === 'inpaint-brush') {
+        const maskCanvas = ensureInpaintMaskCanvas();
+        const ctx = maskCanvas.getContext('2d');
+        if (!ctx) return;
+        isDrawingToolRef.current = true;
+        const pt = { x: coords.imgX, y: coords.imgY };
+        lastImagePointRef.current = pt;
+        drawBrushSegment(ctx, pt, pt, inpaintBrushSizeRef.current, '#EC4899');
+        setHasInpaintMask(true);
+        redrawToolOverlay();
+      } else if (mode === 'inpaint-lasso') {
+        ensureInpaintMaskCanvas();
+        isDrawingToolRef.current = true;
+        lassoPointsRef.current = [{ x: coords.imgX, y: coords.imgY }];
+        redrawToolOverlay();
+      }
+    };
+
+    const handleOverlayPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const coords = screenClientToImagePoint(e.clientX, e.clientY);
+      if (!coords) return;
+
+      hoverScreenPosRef.current = { x: coords.screenX, y: coords.screenY };
+
+      const mode = toolModeRef.current;
+
+      if (mode === 'eyedropper' && workImageCanvasRef.current) {
+        const ctx = workImageCanvasRef.current.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          eyedropperHoverHexRef.current = sampleCanvasColorHex(
+            ctx,
+            coords.imgX,
+            coords.imgY,
+            workImageCanvasRef.current.width,
+            workImageCanvasRef.current.height
+          );
+        }
+      }
+
+      if (isDrawingToolRef.current && activeDrawPointerIdRef.current === e.pointerId) {
+        const pt = { x: coords.imgX, y: coords.imgY };
+        if (mode === 'erase-brush' && workImageCanvasRef.current) {
+          const ctx = workImageCanvasRef.current.getContext('2d', { willReadFrequently: true });
+          if (ctx && lastImagePointRef.current) {
+            drawBrushSegment(
+              ctx,
+              lastImagePointRef.current,
+              pt,
+              eraseBrushSizeRef.current,
+              eraseBrushColorRef.current
+            );
+          }
+          lastImagePointRef.current = pt;
+        } else if (mode === 'inpaint-brush' && inpaintMaskCanvasRef.current) {
+          const ctx = inpaintMaskCanvasRef.current.getContext('2d');
+          if (ctx && lastImagePointRef.current) {
+            drawBrushSegment(
+              ctx,
+              lastImagePointRef.current,
+              pt,
+              inpaintBrushSizeRef.current,
+              '#EC4899'
+            );
+          }
+          lastImagePointRef.current = pt;
+        } else if (mode === 'inpaint-lasso') {
+          const prev = lassoPointsRef.current[lassoPointsRef.current.length - 1];
+          if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 3) {
+            lassoPointsRef.current.push(pt);
+          }
+        }
+      }
+
+      redrawToolOverlay();
+    };
+
+    const handleOverlayPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (!isDrawingToolRef.current || activeDrawPointerIdRef.current !== e.pointerId) return;
+
+      isDrawingToolRef.current = false;
+      activeDrawPointerIdRef.current = null;
+      lastImagePointRef.current = null;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if already released
+      }
+
+      const mode = toolModeRef.current;
+
+      if (mode === 'erase-brush' && workImageCanvasRef.current && pageColorImageUrlRef.current) {
+        const prevUrl = pageColorImageUrlRef.current;
+        const w = workImageCanvasRef.current.width;
+        const h = workImageCanvasRef.current.height;
+        pushImageUndoSnapshot(prevUrl, w, h);
+
+        // Commit lossless PNG at 100% original resolution without resetting zoom/pan
+        const nextPng = workImageCanvasRef.current.toDataURL('image/png');
+        skipNextAutoFitRef.current = true;
+        workImageLoadedUrlRef.current = nextPng;
+        onLoadColorImageRef.current(
+          nextPng,
+          pageColorFileNameRef.current || 'edited.png',
+          w,
+          h
+        );
+      } else if (mode === 'inpaint-lasso' && inpaintMaskCanvasRef.current) {
+        const pts = lassoPointsRef.current;
+        if (pts.length >= 3) {
+          const ctx = inpaintMaskCanvasRef.current.getContext('2d');
+          if (ctx) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 1; i < pts.length; i++) {
+              ctx.lineTo(pts[i].x, pts[i].y);
+            }
+            ctx.closePath();
+            ctx.fillStyle = '#EC4899';
+            ctx.fill();
+            ctx.restore();
+            setHasInpaintMask(true);
+          }
+        }
+        lassoPointsRef.current = [];
+      }
+
+      redrawToolOverlay();
+    };
+
+    const handleOverlayWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+      const canvas = fabricRef.current;
+      const container = containerRef.current;
+      if (!canvas || !container) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = container.getBoundingClientRect();
+      let nextZoom = canvas.getZoom() * Math.pow(0.9985, e.deltaY);
+      nextZoom = Math.max(0.12, Math.min(5, nextZoom));
+      canvas.zoomToPoint(new Point(e.clientX - rect.left, e.clientY - rect.top), nextZoom);
+      updateViewportOverlayRect();
     };
 
     const zoomByFactor = (factor: number) => {
@@ -1246,9 +2381,12 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           if (!canvas) return;
 
           if (!forceNew) {
-            const existing = (canvas.getObjects() as ComicTextbox[]).find(
-              (o) => o.dialogueId === item.id
-            );
+            const existing = canvas
+              .getObjects()
+              .find(
+                (o): o is ComicTextbox =>
+                  o instanceof Textbox && (o as ComicTextbox).dialogueId === item.id
+              );
             if (existing) {
               const centerBefore = existing.getCenterPoint();
               existing.rawText = item.text;
@@ -1259,9 +2397,11 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
               existing.initDimensions();
               existing.setPositionByOrigin(centerBefore, 'center', 'center');
               existing.setCoords();
-              if (!panModeRef.current) {
+              if (!panModeRef.current && toolModeRef.current === 'select') {
                 canvas.setActiveObject(existing);
                 setHasSelection(true);
+                setSelectedBubbleStyle(null);
+                setTailHandlePos(null);
                 setActiveStyle(extractStyleFromTextbox(existing));
               }
               canvas.requestRenderAll();
@@ -1271,10 +2411,16 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           }
 
           const tb = createTextboxForDialogue(item, canvas.getObjects().length);
+          if (panModeRef.current || toolModeRef.current !== 'select') {
+            tb.selectable = false;
+            tb.evented = false;
+          }
           canvas.add(tb);
-          if (!panModeRef.current) {
+          if (!panModeRef.current && toolModeRef.current === 'select') {
             canvas.setActiveObject(tb);
             setHasSelection(true);
+            setSelectedBubbleStyle(null);
+            setTailHandlePos(null);
             setActiveStyle(extractStyleFromTextbox(tb));
           }
           canvas.requestRenderAll();
@@ -1286,8 +2432,10 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           if (!canvas || items.length === 0) return;
 
           const existingByDialogueId = new Map<string, ComicTextbox>();
-          for (const obj of canvas.getObjects() as ComicTextbox[]) {
-            if (obj.dialogueId) existingByDialogueId.set(obj.dialogueId, obj);
+          for (const obj of canvas.getObjects()) {
+            if (obj instanceof Textbox && (obj as ComicTextbox).dialogueId) {
+              existingByDialogueId.set((obj as ComicTextbox).dialogueId!, obj as ComicTextbox);
+            }
           }
 
           let lastObj: ComicTextbox | null = null;
@@ -1306,14 +2454,20 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
               lastObj = existing;
             } else {
               const tb = createTextboxForDialogue(item, idx);
+              if (panModeRef.current || toolModeRef.current !== 'select') {
+                tb.selectable = false;
+                tb.evented = false;
+              }
               canvas.add(tb);
               lastObj = tb;
             }
           });
 
-          if (lastObj && !panModeRef.current) {
+          if (lastObj && !panModeRef.current && toolModeRef.current === 'select') {
             canvas.setActiveObject(lastObj);
             setHasSelection(true);
+            setSelectedBubbleStyle(null);
+            setTailHandlePos(null);
             setActiveStyle(extractStyleFromTextbox(lastObj));
           }
           canvas.requestRenderAll();
@@ -1324,14 +2478,15 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           const canvas = fabricRef.current;
           if (!canvas) return;
           let changed = false;
-          for (const obj of canvas.getObjects() as ComicTextbox[]) {
-            if (obj.dialogueId === dialogueId) {
-              const centerBefore = obj.getCenterPoint();
-              obj.rawText = newText;
-              obj.set('text', obj.isUppercase ? newText.toLocaleUpperCase('vi-VN') : newText);
-              obj.initDimensions();
-              obj.setPositionByOrigin(centerBefore, 'center', 'center');
-              obj.setCoords();
+          for (const obj of canvas.getObjects()) {
+            if (obj instanceof Textbox && (obj as ComicTextbox).dialogueId === dialogueId) {
+              const tb = obj as ComicTextbox;
+              const centerBefore = tb.getCenterPoint();
+              tb.rawText = newText;
+              tb.set('text', tb.isUppercase ? newText.toLocaleUpperCase('vi-VN') : newText);
+              tb.initDimensions();
+              tb.setPositionByOrigin(centerBefore, 'center', 'center');
+              tb.setCoords();
               changed = true;
             }
           }
@@ -1343,14 +2498,24 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
 
         selectByDialogueId(dialogueId: string) {
           const canvas = fabricRef.current;
-          if (!canvas || panModeRef.current) return;
-          const match = (canvas.getObjects() as ComicTextbox[]).find(
-            (o) => o.dialogueId === dialogueId
+          if (!canvas) return;
+          if (panModeRef.current || toolModeRef.current !== 'select') {
+            setPanMode(false);
+            panModeRef.current = false;
+            setToolMode('select');
+            toolModeRef.current = 'select';
+            applyCanvasInteractivity(false, 'select');
+            redrawToolOverlay();
+          }
+          const match = (canvas.getObjects() as CanvasLayerObject[]).find(
+            (o): o is ComicTextbox => o instanceof Textbox && (o as ComicTextbox).dialogueId === dialogueId
           );
           if (match) {
             canvas.setActiveObject(match);
             canvas.requestRenderAll();
             setHasSelection(true);
+            setSelectedBubbleStyle(null);
+            setTailHandlePos(null);
             setActiveStyle(extractStyleFromTextbox(match));
           }
         },
@@ -1370,7 +2535,13 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           return getSerializedFromCanvas();
         },
       }),
-      [createTextboxForDialogue, getSerializedFromCanvas, notifyObjectsAndPresence]
+      [
+        applyCanvasInteractivity,
+        createTextboxForDialogue,
+        getSerializedFromCanvas,
+        notifyObjectsAndPresence,
+        redrawToolOverlay,
+      ]
     );
 
     const activeWatermarkSrc = getActiveWatermarkSrc(watermarkConfig);
@@ -1400,7 +2571,7 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
               Khung 2 · Ảnh màu
             </span>
             <span className="text-[10px] text-[#9CA3AF] font-mono-tabular whitespace-nowrap shrink-0">
-              · {layerCount} chữ
+              · {layerCount} lớp
             </span>
             {page.isCompleted && (
               <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#064E3B]/80 border border-[#10B981]/60 text-[9px] font-semibold text-[#6EE7B7] whitespace-nowrap shrink-0">
@@ -1580,9 +2751,46 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           </div>
         </div>
 
+        {/* Interactive Speech Bubbles + Image Erase/Inpaint Toolbar */}
+        <CanvasImageToolsBar
+          hasImage={Boolean(page.colorImageUrl)}
+          toolMode={toolMode}
+          onChangeToolMode={handleChangeToolMode}
+          onAddSpeechBubble={handleAddSpeechBubble}
+          eraseBrushSize={eraseBrushSize}
+          onChangeEraseBrushSize={(sz) => {
+            setEraseBrushSize(sz);
+            eraseBrushSizeRef.current = sz;
+            redrawToolOverlay();
+          }}
+          eraseBrushColor={eraseBrushColor}
+          onChangeEraseBrushColor={(c) => {
+            setEraseBrushColor(c);
+            eraseBrushColorRef.current = c;
+            redrawToolOverlay();
+          }}
+          inpaintBrushSize={inpaintBrushSize}
+          onChangeInpaintBrushSize={(sz) => {
+            setInpaintBrushSize(sz);
+            inpaintBrushSizeRef.current = sz;
+            redrawToolOverlay();
+          }}
+          hasInpaintMask={hasInpaintMask}
+          isInpainting={isInpainting}
+          inpaintError={inpaintError}
+          onDismissInpaintError={() => setInpaintError(null)}
+          onRunInpaint={() => void handleRunInpaint()}
+          onClearInpaintMask={handleClearInpaintMask}
+          imageUndoCount={imageUndoCount}
+          onUndoImageEdit={handleUndoImageEdit}
+          selectedBubbleStyle={selectedBubbleStyle}
+          onChangeBubbleStyle={handleChangeBubbleStyle}
+          onDeleteSelectedBubble={handleDeleteSelected}
+        />
+
         {/* Fixed Text Formatting Toolbar */}
         <TextFormattingToolbar
-          hasSelection={hasSelection && !panMode}
+          hasSelection={(hasSelection || Boolean(selectedBubbleStyle)) && !panMode && toolMode === 'select'}
           style={activeStyle}
           defaultFontPref={defaultFontPref}
           justPinnedLabel={justPinnedLabel}
@@ -1630,6 +2838,48 @@ export const ColorCanvasPanel = forwardRef<ColorCanvasHandle, ColorCanvasPanelPr
           }`}
         >
           <canvas ref={canvasElRef} className="block" />
+
+          {/* Interactive Brush Eraser / Eyedropper / Inpaint Mask Overlay Canvas */}
+          {page.colorImageUrl && toolMode !== 'select' && !stitchSession && (
+            <canvas
+              ref={toolOverlayCanvasRef}
+              onPointerDown={(e) => void handleOverlayPointerDown(e)}
+              onPointerMove={handleOverlayPointerMove}
+              onPointerUp={handleOverlayPointerUp}
+              onPointerCancel={handleOverlayPointerUp}
+              onPointerLeave={() => {
+                hoverScreenPosRef.current = null;
+                redrawToolOverlay();
+              }}
+              onWheel={handleOverlayWheel}
+              className={`absolute inset-0 w-full h-full z-15 ${
+                panMode || isSpaceHeld || isActivelyPanning
+                  ? 'pointer-events-none'
+                  : toolMode === 'eyedropper'
+                    ? 'cursor-crosshair'
+                    : toolMode === 'inpaint-lasso'
+                      ? 'cursor-crosshair'
+                      : 'cursor-none'
+              }`}
+            />
+          )}
+
+          {/* Draggable Speech Bubble Tail Tip Handle */}
+          {tailHandlePos && toolMode === 'select' && !panMode && !stitchSession && (
+            <div
+              onPointerDown={handleTailHandlePointerDown}
+              onPointerMove={handleTailHandlePointerMove}
+              onPointerUp={handleTailHandlePointerUp}
+              onPointerCancel={handleTailHandlePointerUp}
+              title="Kéo chấm cam để chỉnh hướng & độ dài đuôi bong bóng thoại"
+              style={{
+                left: `${tailHandlePos.x}px`,
+                top: `${tailHandlePos.y}px`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              className="absolute z-20 w-4 h-4 rounded-full bg-[#F59E0B] border-2 border-white shadow-[0_0_0_2px_rgba(17,24,39,0.75)] hover:scale-125 transition-transform cursor-grab active:cursor-grabbing"
+            />
+          )}
 
           {/* Non-blocking Live Watermark Preview Overlay */}
           {showWatermarkPreview && page.colorImageUrl && activeWatermarkSrc && viewportRect.width > 0 && (
