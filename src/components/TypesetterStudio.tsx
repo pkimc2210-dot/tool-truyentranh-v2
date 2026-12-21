@@ -2055,17 +2055,41 @@ export function TypesetterStudio({
         }),
       });
 
-      const payload = (await response.json()) as {
+      const rawBody = await response.text();
+      let payload: {
         dialogues?: Array<{
           text: string;
           category: DialogueCategory;
           box: [number, number, number, number];
         }>;
         error?: string;
-      };
+      } = {};
+
+      if (rawBody.trim()) {
+        try {
+          payload = JSON.parse(rawBody) as typeof payload;
+        } catch {
+          console.error('[OCR API] Phản hồi không phải JSON:', {
+            status: response.status,
+            preview: rawBody.slice(0, 300),
+          });
+          throw new Error(
+            response.status === 404 || response.status === 405
+              ? `Máy chủ hiện tại chưa bật API /api/extract-text (HTTP ${response.status}). Hãy đẩy bản cập nhật mới lên Cloudflare Pages / Vercel và thêm biến GEMINI_API_KEY.`
+              : `Máy chủ trả về phản hồi không hợp lệ (HTTP ${response.status}). Vui lòng kiểm tra cấu hình GEMINI_API_KEY và thử lại.`
+          );
+        }
+      } else if (!response.ok) {
+        console.error('[OCR API] Phản hồi rỗng từ máy chủ:', { status: response.status });
+        throw new Error(
+          response.status === 405 || response.status === 404
+            ? `API quét chữ /api/extract-text chưa được triển khai trên hosting (HTTP ${response.status}). Hãy đẩy bản code mới (có thư mục functions/api) lên Cloudflare Pages và thêm biến GEMINI_API_KEY trong Settings → Environment variables.`
+            : `Máy chủ trả về phản hồi rỗng (HTTP ${response.status}). Hãy kiểm tra biến GEMINI_API_KEY hoặc thử lại sau giây lát.`
+        );
+      }
 
       if (!response.ok) {
-        throw new Error(payload.error || 'Không thể bóc tách chữ từ ảnh này.');
+        throw new Error(payload.error || `Không thể bóc tách chữ từ ảnh này (HTTP ${response.status}).`);
       }
 
       return Array.isArray(payload.dialogues) ? payload.dialogues : [];
