@@ -238,7 +238,9 @@ export default async function handler(
       return;
     }
 
-    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+    const apiKey = (process.env.GEMINI_API_KEY || '')
+      .replace(/^["']|["']$/g, '')
+      .replace(/\s+/g, '');
     if (!apiKey) {
       res.status(500).json({
         error:
@@ -330,11 +332,34 @@ export default async function handler(
     res.status(200).json({ dialogues: items });
   } catch (error: unknown) {
     console.error('[Vercel OCR Error]', error);
-    const errObj = error as { status?: number; message?: string };
-    const status = errObj?.status || 500;
-    const msg = errObj?.message || 'Lỗi không xác định khi gọi Gemini AI.';
+    const errObj = error as {
+      status?: number;
+      statusCode?: number;
+      body?: string;
+      message?: string;
+    };
+    const status = errObj?.status || errObj?.statusCode || 500;
+    const rawDetail = (() => {
+      if (typeof errObj?.body === 'string' && errObj.body.trim()) {
+        try {
+          const parsedBody = JSON.parse(errObj.body) as {
+            error?: { message?: string; status?: string };
+          };
+          if (parsedBody?.error?.message) {
+            return parsedBody.error.status
+              ? `${parsedBody.error.status}: ${parsedBody.error.message}`
+              : parsedBody.error.message;
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+      }
+      return errObj?.message || 'Lỗi không xác định khi gọi Gemini AI.';
+    })();
+
+    const safeDetail = rawDetail.replace(/AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+/g, '[REDACTED]').slice(0, 320);
     res.status(status >= 400 && status < 600 ? status : 500).json({
-      error: `Không thể bóc tách chữ: ${msg}`,
+      error: `Không thể bóc tách chữ (HTTP ${status}): ${safeDetail}`,
     });
   }
 }

@@ -267,12 +267,14 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
       );
     }
 
-    const apiKey = (context.env.GEMINI_API_KEY || '').trim();
+    const apiKey = (context.env.GEMINI_API_KEY || '')
+      .replace(/^["']|["']$/g, '')
+      .replace(/\s+/g, '');
     if (!apiKey) {
       return jsonResponse(
         {
           error:
-            'Chưa cấu hình biến môi trường GEMINI_API_KEY trên Cloudflare Pages. Hãy vào Cloudflare Pages → Settings → Environment variables, thêm GEMINI_API_KEY rồi bấm Retry deployment.',
+            'Chưa cấu hình biến môi trường GEMINI_API_KEY trên Cloudflare Pages. Hãy vào Cloudflare Pages → Settings → Variables and secrets, thêm GEMINI_API_KEY rồi bấm Retry deployment.',
         },
         500
       );
@@ -368,33 +370,75 @@ export async function onRequestPost(context: PagesContext): Promise<Response> {
     return jsonResponse({ dialogues: items }, 200);
   } catch (error: unknown) {
     console.error('[Cloudflare Pages OCR Error]', error);
-    const errObj = error as { status?: number; message?: string };
-    const status = errObj?.status || 500;
-    const msg = errObj?.message || 'Lỗi không xác định khi gọi Gemini AI.';
+    const errObj = error as {
+      status?: number;
+      statusCode?: number;
+      body?: string;
+      message?: string;
+    };
+    const status = errObj?.status || errObj?.statusCode || 500;
+    const rawDetail = (() => {
+      if (typeof errObj?.body === 'string' && errObj.body.trim()) {
+        try {
+          const parsedBody = JSON.parse(errObj.body) as {
+            error?: { message?: string; status?: string };
+          };
+          if (parsedBody?.error?.message) {
+            return parsedBody.error.status
+              ? `${parsedBody.error.status}: ${parsedBody.error.message}`
+              : parsedBody.error.message;
+          }
+        } catch {
+          // ignore non-JSON body
+        }
+      }
+      return errObj?.message || 'Lỗi không xác định khi gọi Gemini AI.';
+    })();
 
+    const safeDetail = rawDetail.replace(/AIza[0-9A-Za-z_-]+|AQ\.[0-9A-Za-z._-]+/g, '[REDACTED]').slice(0, 320);
+    const lowerDetail = safeDetail.toLowerCase();
+
+    if (lowerDetail.includes('user location is not supported')) {
+      return jsonResponse(
+        {
+          error: `Vùng máy chủ Cloudflare Pages hiện tại không được Gemini API hỗ trợ (${safeDetail}). Hãy thử bật Smart Placement trên Cloudflare hoặc triển khai lên Vercel.`,
+        },
+        400
+      );
+    }
     if (
-      status === 403 ||
-      status === 400 ||
-      msg.includes('API_KEY_INVALID') ||
-      msg.includes('PERMISSION_DENIED')
+      status === 401 ||
+      lowerDetail.includes('api_key_invalid') ||
+      lowerDetail.includes('api key not valid') ||
+      lowerDetail.includes('unauthenticated') ||
+      lowerDetail.includes('access_token_type_unsupported')
     ) {
       return jsonResponse(
         {
-          error:
-            'Khóa GEMINI_API_KEY không hợp lệ hoặc thiếu quyền truy cập. Hãy kiểm tra lại GEMINI_API_KEY trên Cloudflare Pages.',
+          error: `Khóa GEMINI_API_KEY bị từ chối (${safeDetail}). Nếu bạn vừa tạo khóa AQ... mới trên Google AI Studio, hãy đợi 1 phút rồi thử lại hoặc tạo khóa mới và dán dạng Secret.`,
         },
-        status === 403 ? 403 : 400
+        status === 401 ? 401 : 400
       );
     }
-    if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+    if (status === 403 || lowerDetail.includes('permission_denied')) {
       return jsonResponse(
         {
-          error:
-            'Đã vượt giới hạn lượt gọi Gemini API. Vui lòng đợi giây lát hoặc kiểm tra hạn mức API key.',
+          error: `Khóa GEMINI_API_KEY bị thiếu quyền truy cập (${safeDetail}). Hãy kiểm tra hạn chế khóa (API restrictions) hoặc trạng thái project trên Google AI Studio.`,
+        },
+        403
+      );
+    }
+    if (status === 429 || lowerDetail.includes('resource_exhausted')) {
+      return jsonResponse(
+        {
+          error: `Đã vượt giới hạn lượt gọi Gemini API (${safeDetail}). Vui lòng đợi giây lát hoặc kiểm tra hạn mức API key.`,
         },
         429
       );
     }
-    return jsonResponse({ error: `Không thể bóc tách chữ: ${msg}` }, 500);
+    return jsonResponse(
+      { error: `Không thể bóc tách chữ (HTTP ${status}): ${safeDetail}` },
+      status >= 400 && status < 600 ? status : 500
+    );
   }
 }
